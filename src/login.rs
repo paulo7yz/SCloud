@@ -1,6 +1,7 @@
-//! SoundCloud sign-in through an embedded browser window (Edge WebView2).
+//! SoundCloud sign-in through an embedded native browser window
+//! (Edge WebView2 on Windows, WebKitGTK 4.1 on Linux).
 //!
-//! The window runs as a SEPARATE process (`scloud.exe --sc-login`) so its event loop
+//! The window runs as a SEPARATE process (`scloud --sc-login`) so its event loop
 //! doesn't interfere with the main window. The user signs in as usual (email, Google, Apple…),
 //! the process sees the `oauth_token` cookie, prints it to stdout and exits.
 
@@ -21,15 +22,15 @@ pub fn webview_data_dir() -> PathBuf {
 
 /// Called from the main app: opens the sign-in window and waits for the token.
 pub fn login_blocking() -> Result<String, String> {
-    if !cfg!(windows) {
-        return Err("Окно входа пока есть только в Windows-версии".into());
+    if !cfg!(any(windows, target_os = "linux")) {
+        return Err("Janela de login nativa disponível apenas no Windows e Linux".into());
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let out = Command::new(exe)
         .arg(LOGIN_ARG)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::inherit())
         .output()
         .map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&out.stdout);
@@ -37,7 +38,7 @@ pub fn login_blocking() -> Result<String, String> {
         .find_map(|l| l.strip_prefix("TOKEN:"))
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
-        .ok_or_else(|| "Окно входа закрыто без входа".to_string())
+        .ok_or_else(|| "Janela de login fechada sem concluir o login".to_string())
 }
 
 /// Delete the saved sign-in in the embedded browser (for "Sign out").
@@ -46,7 +47,7 @@ pub fn forget_webview_session() {
 }
 
 /// Entry point of the `--sc-login` process.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub fn run_login_window() {
     use std::io::Write;
     use std::time::{Duration, Instant};
@@ -66,12 +67,15 @@ pub fn run_login_window() {
 
     let event_loop = EventLoop::new();
     let window = match WindowBuilder::new()
-        .with_title("Вход в SoundCloud — SCloud")
+        .with_title("Entrar no SoundCloud — SCloud")
         .with_inner_size(tao::dpi::LogicalSize::new(480.0, 720.0))
         .build(&event_loop)
     {
         Ok(w) => w,
-        Err(_) => std::process::exit(1),
+        Err(e) => {
+            eprintln!("Erro ao criar janela de login: {e}");
+            std::process::exit(1);
+        }
     };
 
     let mut context = WebContext::new(Some(webview_data_dir()));
@@ -86,16 +90,28 @@ pub fn run_login_window() {
           setInterval(check, 1000);
         })();
     "#;
-    let webview = match WebViewBuilder::new_with_web_context(&mut context)
+    let builder = WebViewBuilder::new_with_web_context(&mut context)
         .with_url("https://soundcloud.com/signin")
         .with_initialization_script(script)
         .with_ipc_handler(|req| finish(req.body()))
         // Google/Apple/Facebook sign-in opens in a popup, so allow it
-        .with_new_window_req_handler(|_url, _features| wry::NewWindowResponse::Allow)
-        .build(&window)
+        .with_new_window_req_handler(|_url, _features| wry::NewWindowResponse::Allow);
+    #[cfg(target_os = "linux")]
+    let built = {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        let vbox = window.default_vbox().expect("GTK default_vbox indisponível");
+        builder.build_gtk(vbox)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let built = builder.build(&window);
+    let webview = match built
     {
         Ok(w) => w,
-        Err(_) => std::process::exit(2), // no WebView2 Runtime
+        Err(e) => {
+            eprintln!("Erro ao criar WebView de login: {e}");
+            std::process::exit(2);
+        }
     };
 
     let mut last_check = Instant::now();
@@ -124,7 +140,7 @@ pub fn run_login_window() {
     });
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn run_login_window() {
     std::process::exit(1);
 }
@@ -135,7 +151,7 @@ pub fn run_login_window() {
 // SoundCloud protects write requests (likes, history entries) with
 // DataDome: a plain HTTP request from the app gets a 403. So such
 // requests are sent with fetch straight from the soundcloud.com page in a hidden
-// WebView2 with the same profile you signed in with; to SoundCloud it's just the website.
+// WebView with the same profile you signed in with; to SoundCloud it's just the website.
 //
 // Protocol: the main process writes JSON lines to the bridge's stdin
 //   {"id":1,"method":"PUT","url":"…","token":"…","body":null}
@@ -163,20 +179,33 @@ static BRIDGE: Mutex<Option<std::sync::Arc<Bridge>>> = Mutex::new(None);
 const BRIDGE_IDLE_SECS: u64 = 45;
 
 fn start_bridge() -> Result<Bridge, String> {
-    if !cfg!(windows) {
-        return Err("лайки через браузер пока только в Windows-версии".into());
+    if !cfg!(any(windows, target_os = "linux")) {
+        return Err("ponte de navegador disponível apenas no Windows e Linux".into());
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let stderr_stdio = dirs::data_local_dir()
+        .map(|d| d.join("SCloud"))
+        .and_then(|dir| {
+            let _ = std::fs::create_dir_all(&dir);
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("bridge-error.log"))
+                .ok()
+        })
+        .map(Stdio::from)
+        .unwrap_or_else(Stdio::null);
     let mut child = Command::new(exe)
         .arg(BRIDGE_ARG)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(stderr_stdio)
         .spawn()
         .map_err(|e| e.to_string())?;
-    let stdin = child.stdin.take().ok_or("нет stdin у моста")?;
-    let stdout = child.stdout.take().ok_or("нет stdout у моста")?;
-    let pending: std::sync::Arc<Mutex<HashMap<u64, mpsc::Sender<Result<u16, String>>>>> = Default::default();
+    let stdin = child.stdin.take().ok_or("sem stdin na ponte do navegador")?;
+    let stdout = child.stdout.take().ok_or("sem stdout na ponte do navegador")?;
+    let pending: std::sync::Arc<Mutex<HashMap<u64, mpsc::Sender<Result<u16, String>>>>> =
+        Default::default();
     let p2 = pending.clone();
     let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let alive2 = alive.clone();
@@ -197,10 +226,15 @@ fn start_bridge() -> Result<Bridge, String> {
         // the bridge closed: wake everyone who is waiting
         alive2.store(false, Ordering::Relaxed);
         for (_, tx) in p2.lock().unwrap().drain() {
-            let _ = tx.send(Err("фоновый браузер закрылся".into()));
+            let _ = tx.send(Err("o navegador em segundo plano fechou".into()));
         }
     });
-    drop(child); // the process lives on its own and exits when idle or together with the app
+    // Reap the bridge process when it exits to avoid [scloud] <defunct> zombies
+    let alive_reap = alive.clone();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        alive_reap.store(false, Ordering::Relaxed);
+    });
     Ok(Bridge {
         alive,
         stdin: Mutex::new(stdin),
@@ -229,12 +263,16 @@ pub fn browser_fetch(
     body: Option<serde_json::Value>,
 ) -> Result<u16, String> {
     // if the bridge closed from idleness right at the moment of the request, start a new one and retry
-    match browser_fetch_once(method, url, token, body.clone()) {
-        Err(e) if e.contains("закрылся") || e.contains("не отвечает") => {
+    let res = match browser_fetch_once(method, url, token, body.clone()) {
+        Err(e) if e.contains("fechou") || e.contains("não responde") => {
             browser_fetch_once(method, url, token, body)
         }
         r => r,
+    };
+    if let Err(e) = &res {
+        log_bridge_error(&format!("{method} {url}: {e}"));
     }
+    res
 }
 
 fn browser_fetch_once(
@@ -247,20 +285,21 @@ fn browser_fetch_once(
     let id = bridge.next.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = mpsc::channel();
     bridge.pending.lock().unwrap().insert(id, tx);
-    let line = serde_json::json!({ "id": id, "method": method, "url": url, "token": token, "body": body });
+    let line =
+        serde_json::json!({ "id": id, "method": method, "url": url, "token": token, "body": body });
     {
         let mut stdin = bridge.stdin.lock().unwrap();
-        writeln!(stdin, "{line}").map_err(|e| format!("фоновый браузер не отвечает: {e}"))?;
+        writeln!(stdin, "{line}").map_err(|e| format!("o navegador em segundo plano não responde: {e}"))?;
         let _ = stdin.flush();
     }
     rx.recv_timeout(Duration::from_secs(40)).unwrap_or_else(|_| {
         bridge.pending.lock().unwrap().remove(&id);
-        Err("фоновый браузер не ответил за 40 с".into())
+        Err("o navegador em segundo plano não respondeu em 40 s".into())
     })
 }
 
 /// Entry point of the `--sc-bridge` process.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub fn run_bridge() {
     use tao::{
         event::Event,
@@ -306,7 +345,7 @@ pub fn run_bridge() {
         })();
     "#;
     let p_ready = proxy.clone();
-    let webview = match WebViewBuilder::new_with_web_context(&mut context)
+    let builder = WebViewBuilder::new_with_web_context(&mut context)
         .with_url("https://soundcloud.com/discover")
         .with_initialization_script(ready_script)
         .with_ipc_handler(move |req| {
@@ -318,19 +357,30 @@ pub fn run_bridge() {
                 let _ = writeln!(out, "{body}");
                 let _ = out.flush();
             }
-        })
-        .build(&window)
+        });
+    #[cfg(target_os = "linux")]
+    let built = {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        let vbox = window.default_vbox().expect("GTK default_vbox indisponível");
+        builder.build_gtk(vbox)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let built = builder.build(&window);
+    let webview = match built
     {
         Ok(w) => w,
         Err(_) => std::process::exit(2),
     };
 
-    fn script(cmd: &str) -> Option<String> {
+    fn script(cmd: &str, datadome: Option<&str>) -> Option<String> {
         let v: serde_json::Value = serde_json::from_str(cmd).ok()?;
         let id = v["id"].as_u64()?;
         let method = serde_json::to_string(v["method"].as_str()?).ok()?;
         let url = serde_json::to_string(v["url"].as_str()?).ok()?;
-        let auth = serde_json::to_string(&format!("OAuth {}", v["token"].as_str().unwrap_or(""))).ok()?;
+        let auth =
+            serde_json::to_string(&format!("OAuth {}", v["token"].as_str().unwrap_or(""))).ok()?;
+        let dd = serde_json::to_string(datadome.unwrap_or("")).ok()?;
         let body = if v["body"].is_null() {
             "undefined".to_string()
         } else {
@@ -339,10 +389,27 @@ pub fn run_bridge() {
         Some(format!(
             r#"(async () => {{
                 try {{
+                  const reqBody = {body};
+                  const headers = {{
+                    'Authorization': {auth},
+                    'Accept': 'application/json, text/javascript, */*; q=0.1'
+                  }};
+                  let dd = {dd};
+                  if (!dd) {{
+                    const m = document.cookie.match(/(?:^|;\s*)datadome=([^;]+)/);
+                    if (m) dd = decodeURIComponent(m[1]);
+                  }}
+                  if (dd) {{
+                    headers['x-datadome-clientid'] = dd;
+                  }}
+                  if (reqBody !== undefined) {{
+                    headers['Content-Type'] = 'application/json';
+                  }}
                   const r = await fetch({url}, {{
-                    method: {method}, credentials: 'include',
-                    headers: {{ 'Authorization': {auth}, 'Content-Type': 'application/json' }},
-                    body: {body}
+                    method: {method},
+                    credentials: 'include',
+                    headers,
+                    body: reqBody
                   }});
                   window.ipc.postMessage(JSON.stringify({{ id: {id}, status: r.status }}));
                 }} catch (e) {{
@@ -351,6 +418,14 @@ pub fn run_bridge() {
               }})();"#
         ))
     }
+
+    let get_datadome = |wv: &wry::WebView| -> Option<String> {
+        wv.cookies_for_url("https://soundcloud.com")
+            .ok()?
+            .into_iter()
+            .find(|c| c.name() == "datadome" && !c.value().is_empty())
+            .map(|c| c.value().to_string())
+    };
 
     let mut ready = false;
     let mut queue: Vec<String> = Vec::new();
@@ -368,13 +443,15 @@ pub fn run_bridge() {
             *control_flow = ControlFlow::WaitUntil(last_activity + idle);
             if cmd == "__ready__" {
                 ready = true;
+                let dd = get_datadome(&webview);
                 for c in queue.drain(..) {
-                    if let Some(js) = script(&c) {
+                    if let Some(js) = script(&c, dd.as_deref()) {
                         let _ = webview.evaluate_script(&js);
                     }
                 }
             } else if ready {
-                if let Some(js) = script(&cmd) {
+                let dd = get_datadome(&webview);
+                if let Some(js) = script(&cmd, dd.as_deref()) {
                     let _ = webview.evaluate_script(&js);
                 }
             } else {
@@ -384,7 +461,21 @@ pub fn run_bridge() {
     });
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn run_bridge() {
     std::process::exit(1);
+}
+
+/// Append a diagnostic line to ~/.local/share/SCloud/bridge-error.log.
+pub fn log_bridge_error(msg: &str) {
+    if let Some(dir) = dirs::data_local_dir().map(|d| d.join("SCloud")) {
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("bridge-error.log"))
+        {
+            let _ = writeln!(f, "[bridge] {msg}");
+        }
+    }
 }

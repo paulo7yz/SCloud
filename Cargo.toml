@@ -2,7 +2,7 @@
 name = "scloud"
 version = "0.2.0"
 edition = "2021"
-description = "A native SoundCloud desktop client for Windows (egui + libmpv)"
+description = "A native SoundCloud desktop client (egui + libmpv)"
 license = "MIT"
 repository = "https://github.com/X1ND1/SCloud"
 
@@ -24,15 +24,17 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # icon for scloud.exe (Explorer, shortcuts, taskbar)
 winresource = "0.1"
 
-# SoundCloud sign-in window (Edge WebView2, built into Windows 10/11)
-[target.'cfg(windows)'.dependencies]
+# Native SoundCloud sign-in window & background write bridge (WebView2 on Windows, WebKitGTK 4.1 on Linux)
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 wry = "0.57"
 tao = "0.37"
+# media keys and OS media overlay with cover art (SMTC on Windows, MPRIS on Linux)
+souvlaki = "0.8"
+
+[target.'cfg(windows)'.dependencies]
 # animated taskbar icon (WM_SETICON)
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 raw-window-handle = "0.6"
-# media keys and the Windows media overlay with cover art (SMTC)
-souvlaki = "0.8"
 
 [profile.release]
 opt-level = 3

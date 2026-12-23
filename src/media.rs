@@ -1,8 +1,9 @@
-//! Windows system media controls (SMTC): ⏯ ⏭ ⏮ keys on keyboards and headphones,
-//! the overlay with artwork next to the volume flyout and on the lock screen.
+//! System media controls (SMTC on Windows, MPRIS on Linux/KDE):
+//! play/pause/next/prev keys on keyboards and Bluetooth headsets,
+//! plus the panel/lock-screen overlay with artwork and progress.
 
 use std::sync::mpsc::{channel, Receiver};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use std::time::{Duration, Instant};
 
 pub enum Cmd {
@@ -16,12 +17,12 @@ pub enum Cmd {
 }
 
 pub struct Media {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     controls: Option<souvlaki::MediaControls>,
     rx: Receiver<Cmd>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     last: Option<(u64, bool, bool)>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     last_sent: Instant,
 }
 
@@ -29,7 +30,7 @@ impl Media {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         #[allow(unused_variables)]
         let (tx, rx) = channel::<Cmd>();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             let controls = create(cc, tx, cc.egui_ctx.clone());
             Self {
@@ -39,7 +40,7 @@ impl Media {
                 last_sent: Instant::now(),
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = cc;
             Self { rx }
@@ -63,7 +64,7 @@ impl Media {
         pos: f64,
         paused: bool,
     ) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             use souvlaki::{MediaMetadata, MediaPlayback, MediaPosition};
             let Some(c) = self.controls.as_mut() else { return };
@@ -96,24 +97,33 @@ impl Media {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn create(
     cc: &eframe::CreationContext<'_>,
     tx: std::sync::mpsc::Sender<Cmd>,
     ctx: eframe::egui::Context,
 ) -> Option<souvlaki::MediaControls> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use souvlaki::{MediaControlEvent as E, MediaControls, PlatformConfig, SeekDirection};
 
-    let handle = cc.window_handle().ok()?;
-    let hwnd = match handle.as_raw() {
-        RawWindowHandle::Win32(w) => w.hwnd.get() as *mut std::ffi::c_void,
-        _ => return None,
+    #[cfg(windows)]
+    let hwnd = {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let handle = cc.window_handle().ok()?;
+        match handle.as_raw() {
+            RawWindowHandle::Win32(w) => Some(w.hwnd.get() as *mut std::ffi::c_void),
+            _ => return None,
+        }
     };
+    #[cfg(not(windows))]
+    let hwnd = {
+        let _ = cc;
+        None
+    };
+
     let config = PlatformConfig {
         dbus_name: "scloud",
         display_name: "SCloud",
-        hwnd: Some(hwnd),
+        hwnd,
     };
     let mut controls = MediaControls::new(config).ok()?;
     controls

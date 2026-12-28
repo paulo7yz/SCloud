@@ -99,6 +99,11 @@ pub struct Track {
 }
 
 impl Track {
+    /// False for stub track objects (`{ "id": ... }`) returned in stations and playlists.
+    pub fn is_hydrated(&self) -> bool {
+        self.title.is_some()
+    }
+
     pub fn title(&self) -> String {
         fix_text(self.title.as_deref().unwrap_or("Sem título"))
     }
@@ -966,6 +971,7 @@ impl Client {
         let mut full: std::collections::HashMap<u64, Track> = item
             .tracks
             .drain(..)
+            .filter(|t| t.is_hydrated())
             .map(|t| (t.id, t))
             .collect();
         let missing: Vec<u64> = ids

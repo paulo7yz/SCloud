@@ -98,7 +98,7 @@ impl WaveMode {
                 "phonk", "drill", "trap", "edm", "dance", "house", "techno", "drum", "dnb",
                 "hardstyle", "rock", "metal", "hyperpop", "sped up", "speed up", "club", "rage",
                 "workout", "funk", "mandelão", "mandelao", "mtg", "eletrônica", "eletronica",
-                "baile", "bass",
+                "baile", "bass", "dubstep", "riddim", "tearout", "briddim", "brostep", "halftime",
             ],
             WaveMode::NoWords => &[
                 "instrumental", "instrumentals", "ambient", "lofi", "lo-fi", "beat", "beats",
@@ -118,7 +118,7 @@ impl WaveMode {
             ],
             WaveMode::Energetic => &[
                 "phonk", "drill", "edm festival", "rage trap", "drum and bass",
-                "hardstyle", "funk mandelao",
+                "hardstyle", "funk mandelao", "dubstep riddim", "tearout dubstep",
             ],
             WaveMode::NoWords => &[
                 "lofi beats instrumental", "ambient instrumental", "piano instrumental",
@@ -1115,7 +1115,8 @@ impl WaveModel {
         }
     }
 
-    /// Online pairwise SGD update: `reward` in `[-1.0, +1.0]` (like=+1, full listen=+0.5, skip=-0.8).
+    /// Online pairwise SGD update: `reward` in `[-1.0, +1.0]`.
+    /// Only applies negative gradient on actual skips; full listens use `0.85` so weights don't decay on 0-skip sessions.
     pub fn record_outcome(
         &mut self,
         features: &[f32; 8],
@@ -1128,9 +1129,9 @@ impl WaveModel {
         let target = if liked {
             1.0f32
         } else if skipped {
-            -0.8
-        } else if listen_sec >= 30.0 {
-            0.4
+            -0.85
+        } else if listen_sec >= 25.0 {
+            0.85
         } else {
             0.0
         };
@@ -1140,10 +1141,13 @@ impl WaveModel {
             .zip(features.iter())
             .map(|(w, f)| w * f)
             .sum();
-        let err = (target - pred.tanh()).clamp(-1.5, 1.5);
+        // Scale pred before tanh so typical linear sums (~2..4) don't immediately saturate
+        let err = (target - (pred * 0.35).tanh()).clamp(-1.5, 1.5);
         let lr = 0.03f32;
-        for (w, f) in self.weights.iter_mut().zip(features.iter()) {
-            *w = (*w * 0.999 + lr * err * f).clamp(-2.5, 3.5);
+        if target.abs() > 0.01 {
+            for (w, f) in self.weights.iter_mut().zip(features.iter()) {
+                *w = (*w + lr * err * f).clamp(-2.5, 3.5);
+            }
         }
         let s = (src as usize).min(3);
         self.src_pulls[s] = self.src_pulls[s].saturating_add(1);
@@ -1599,7 +1603,17 @@ pub fn generate(api: &Client, p: &Profile, count: usize) -> Vec<Track> {
         .map(|s| (s.avoid_genres.clone(), s.avoid_artists.clone()))
         .unwrap_or_default();
     let variant_char = if use_learned_mmr { 'B' } else { 'A' };
-    let mut scored: Vec<(f32, Track)> = Vec::new();
+    // Compute user's median RMS energy so Calm/Energetic adapts to heavily mastered genres (e.g. dubstep/riddim)
+    let median_rms: f32 = {
+        let mut vals: Vec<f32> = model.track_energy.values().map(|ws| ws.rms_energy).collect();
+        if vals.len() >= 3 {
+            vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            vals[vals.len() / 2]
+        } else {
+            0.50
+        }
+    };
+    let mut scored: Vec<(f32, Track, u8)> = Vec::new();
     for (_, (t, src, hits)) in agg {
         // Respect active per-track skip cooldowns (auto-expires without burning the artist)
         if let Some(&until) = model.track_cooldowns.get(&t.id) {
@@ -1685,13 +1699,14 @@ pub fn generate(api: &Client, p: &Profile, count: usize) -> Vec<Track> {
             .fold(0.0f32, f32::max);
         score += cooc_bonus * 0.45;
 
-        // Waveform energy alignment for Calm / Energetic when cached stats exist
+        // Waveform energy alignment relative to user's own median RMS (works for loud dubstep/riddim too)
         if let Some(ws) = model.track_energy.get(&t.id) {
+            let delta_rms = ws.rms_energy - median_rms;
             match p.mode {
-                WaveMode::Calm if ws.rms_energy < 0.38 => score += 0.45,
-                WaveMode::Calm if ws.rms_energy > 0.65 => score -= 0.45,
-                WaveMode::Energetic if ws.rms_energy > 0.55 => score += 0.45,
-                WaveMode::Energetic if ws.rms_energy < 0.30 => score -= 0.45,
+                WaveMode::Calm if delta_rms < -0.05 => score += 0.45,
+                WaveMode::Calm if delta_rms > 0.08 => score -= 0.45,
+                WaveMode::Energetic if delta_rms > 0.03 => score += 0.45,
+                WaveMode::Energetic if delta_rms < -0.10 => score -= 0.45,
                 _ => {}
             }
             if ws.intro_frac > 0.25 {
@@ -1763,15 +1778,15 @@ pub fn generate(api: &Client, p: &Profile, count: usize) -> Vec<Track> {
         }
         // Dampen penalty if user genuinely loves this artist (multiple likes)
         let _ = &p.artist_like_counts;
-        scored.push((score, t));
+        scored.push((score, t, src));
     }
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
     // --- strict canonical dedupe + MMR diversity selection ---
     let cap: u8 = if p.mode == WaveMode::Favorite || radio { 2 } else { 1 };
-    let mut pool: Vec<(f32, Track)> = Vec::with_capacity(scored.len());
+    let mut pool: Vec<(f32, Track, u8)> = Vec::with_capacity(scored.len());
     let mut seen_canon: HashSet<String> = HashSet::new();
-    for (sc, t) in scored {
+    for (sc, t, src) in scored {
         if let Some(ck) = canonical_key(&t) {
             if !seen_canon.insert(ck) {
                 continue;
@@ -1781,11 +1796,11 @@ pub fn generate(api: &Client, p: &Profile, count: usize) -> Vec<Track> {
         if pool
             .iter()
             .take(40)
-            .any(|(_, prev)| is_near_duplicate(prev, &t))
+            .any(|(_, prev, _)| is_near_duplicate(prev, &t))
         {
             continue;
         }
-        pool.push((sc, t));
+        pool.push((sc, t, src));
     }
 
     let mut per_artist: HashMap<String, u8> = HashMap::new();
@@ -1794,20 +1809,25 @@ pub fn generate(api: &Client, p: &Profile, count: usize) -> Vec<Track> {
         // Z-score normalize relevance before MMR so feature scales never swallow diversity penalty
         if pool.len() > 1 {
             let n = pool.len() as f32;
-            let mean = pool.iter().map(|(r, _)| *r).sum::<f32>() / n;
-            let std = (pool.iter().map(|(r, _)| (*r - mean).powi(2)).sum::<f32>() / n)
+            let mean = pool.iter().map(|(r, _, _)| *r).sum::<f32>() / n;
+            let std = (pool.iter().map(|(r, _, _)| (*r - mean).powi(2)).sum::<f32>() / n)
                 .sqrt()
                 .max(0.15);
-            for (r, _) in &mut pool {
+            for (r, _, _) in &mut pool {
                 *r = (*r - mean) / std;
             }
         }
-        // MMR greedy selection: λ * z_relevance - (1 - λ) * max_sim(t, selected)
+        // MMR greedy selection with up to 2 reserved slots for non-related discovery sources
         let lambda = 0.72f32;
+        let mut discovery_slots_used = 0u8;
         while out.len() < count && !pool.is_empty() {
+            let need_discovery = discovery_slots_used < 2 && out.len() >= 3 && (out.len() % 4 == 3);
             let mut best_idx = None;
             let mut best_mmr = f32::NEG_INFINITY;
-            for (i, (rel, cand)) in pool.iter().enumerate() {
+            for (i, (rel, cand, src)) in pool.iter().enumerate() {
+                if need_discovery && *src == 0 {
+                    continue;
+                }
                 let arts = track_artists(cand);
                 if arts.iter().any(|a| per_artist.get(a).copied().unwrap_or(0) >= cap) {
                     continue;
@@ -1822,16 +1842,36 @@ pub fn generate(api: &Client, p: &Profile, count: usize) -> Vec<Track> {
                     best_idx = Some(i);
                 }
             }
+            // Fallback without discovery filter if no non-related candidate remained
+            if best_idx.is_none() && need_discovery {
+                for (i, (rel, cand, _)) in pool.iter().enumerate() {
+                    let arts = track_artists(cand);
+                    if arts.iter().any(|a| per_artist.get(a).copied().unwrap_or(0) >= cap) {
+                        continue;
+                    }
+                    let max_sim = out
+                        .iter()
+                        .map(|sel| mmr_pair_sim(cand, sel))
+                        .fold(0.0f32, f32::max);
+                    let mmr = lambda * (*rel) - (1.0 - lambda) * max_sim * 2.2;
+                    if mmr > best_mmr {
+                        best_mmr = mmr;
+                        best_idx = Some(i);
+                    }
+                }
+            }
             let Some(idx) = best_idx else {
-                // If artist cap blocks everyone and batch is still too small, relax cap once
                 if out.len() < count / 2 {
-                    let (_, t) = pool.remove(0);
+                    let (_, t, _) = pool.remove(0);
                     out.push(t);
                     continue;
                 }
                 break;
             };
-            let (_, picked) = pool.remove(idx);
+            let (_, picked, src) = pool.remove(idx);
+            if src != 0 {
+                discovery_slots_used += 1;
+            }
             let mut arts = track_artists(&picked);
             if arts.is_empty() {
                 arts.push(norm(&picked.artist()));
@@ -1843,7 +1883,7 @@ pub fn generate(api: &Client, p: &Profile, count: usize) -> Vec<Track> {
         }
     } else {
         let mut rest: Vec<Track> = Vec::new();
-        for (_, t) in pool {
+        for (_, t, _) in pool {
             let mut arts = track_artists(&t);
             if arts.is_empty() {
                 arts.push(norm(&t.artist()));

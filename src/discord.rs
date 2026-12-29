@@ -134,14 +134,15 @@ fn build_activity(p: &Presence) -> Value {
     };
     let mut a = json!({
         "type": 2, // Listening
-        "details": clamp(&match &p.fx_label {
-            Some(l) => format!("{} ({l})", p.title),
-            None => p.title.clone(),
-        }),
+        "details": clamp(&p.title),
         "state": clamp(&state),
     });
+    let large_text = match &p.fx_label {
+        Some(l) => format!("{} ({l})", p.title),
+        None => p.title.clone(),
+    };
     if let Some(img) = &p.artwork {
-        a["assets"] = json!({ "large_image": img, "large_text": clamp(&p.title) });
+        a["assets"] = json!({ "large_image": img, "large_text": clamp(&large_text) });
     }
     if !p.paused && p.duration > 0.0 {
         let speed = if p.speed > 0.1 { p.speed } else { 1.0 };
@@ -149,8 +150,12 @@ fn build_activity(p: &Presence) -> Value {
         let end = start + (p.duration / speed * 1000.0) as u64;
         a["timestamps"] = json!({ "start": start, "end": end });
     }
-    if let Some(url) = &p.url {
-        a["buttons"] = json!([{ "label": crate::i18n::t("Слушать на SoundCloud"), "url": url }]);
+    if let Some(url) = p.url.as_deref().filter(|u| u.starts_with("https://")) {
+        let label: String = crate::i18n::t("Слушать на SoundCloud")
+            .chars()
+            .take(32)
+            .collect();
+        a["buttons"] = json!([{ "label": label, "url": url }]);
     }
     a
 }

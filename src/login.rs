@@ -292,17 +292,18 @@ fn browser_fetch_once(
         writeln!(stdin, "{line}").map_err(|e| format!("o navegador em segundo plano não responde: {e}"))?;
         let _ = stdin.flush();
     }
-    rx.recv_timeout(Duration::from_secs(40)).unwrap_or_else(|_| {
+    rx.recv_timeout(Duration::from_secs(120)).unwrap_or_else(|_| {
         bridge.pending.lock().unwrap().remove(&id);
-        Err("o navegador em segundo plano não respondeu em 40 s".into())
+        Err("o navegador em segundo plano não respondeu em 120 s".into())
     })
 }
 
 /// Entry point of the `--sc-bridge` process.
 #[cfg(any(windows, target_os = "linux"))]
 pub fn run_bridge() {
+    use std::collections::{HashSet, VecDeque};
     use tao::{
-        event::Event,
+        event::{Event, WindowEvent},
         event_loop::{ControlFlow, EventLoopBuilder},
         window::WindowBuilder,
     };
@@ -327,7 +328,8 @@ pub fn run_bridge() {
     });
 
     let window = match WindowBuilder::new()
-        .with_title("SCloud")
+        .with_title("SCloud — Verificação SoundCloud")
+        .with_inner_size(tao::dpi::LogicalSize::new(480.0, 560.0))
         .with_visible(false)
         .build(&event_loop)
     {
@@ -337,25 +339,69 @@ pub fn run_bridge() {
     let mut context = WebContext::new(Some(webview_data_dir()));
     let ready_script = r#"
         (function () {
-          if (window.top !== window || location.hostname !== 'soundcloud.com') return;
-          var sent = false;
-          function ready() { if (!sent && window.ipc) { sent = true; window.ipc.postMessage('__ready__'); } }
-          if (document.readyState === 'complete') ready(); else window.addEventListener('load', ready);
-          setTimeout(ready, 8000);
+          if (window.top === window && location.hostname === 'soundcloud.com') {
+            var sent = false;
+            function ready() { if (!sent && window.ipc) { sent = true; window.ipc.postMessage('__ready__'); } }
+            if (document.readyState === 'complete') ready(); else window.addEventListener('load', ready);
+            setTimeout(ready, 8000);
+            return;
+          }
+          if (location.hostname.endsWith('captcha-delivery.com')) {
+            function sendCookie(c, src) {
+              if (typeof c !== 'string' || !c.includes('datadome=')) return;
+              if (window.ipc) window.ipc.postMessage(JSON.stringify({ __dd_cookie__: c, __dd_src__: src }));
+            }
+            window.addEventListener('message', function (ev) {
+              try {
+                var d = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data;
+                if (d && d.cookie) sendCookie(d.cookie, 'postMessage');
+              } catch (_) {}
+            });
+            var origFetch = window.fetch;
+            if (origFetch) {
+              window.fetch = async function () {
+                var res = await origFetch.apply(this, arguments);
+                try {
+                  var u = String((arguments[0] && arguments[0].url) || arguments[0] || '');
+                  if (u.includes('/captcha/check')) {
+                    res.clone().json().then(function (j) {
+                      if (j && j.cookie) sendCookie(j.cookie, 'fetch');
+                    }).catch(function () {});
+                  }
+                } catch (_) {}
+                return res;
+              };
+            }
+            var origOpen = XMLHttpRequest.prototype.open;
+            XMLHttpRequest.prototype.open = function (m, u) {
+              this.__ddUrl = String(u || '');
+              return origOpen.apply(this, arguments);
+            };
+            var origSend = XMLHttpRequest.prototype.send;
+            XMLHttpRequest.prototype.send = function () {
+              if (this.__ddUrl && this.__ddUrl.includes('/captcha/check')) {
+                this.addEventListener('load', function () {
+                  try {
+                    var j = JSON.parse(this.responseText || '');
+                    if (j && j.cookie) sendCookie(j.cookie, 'xhr');
+                  } catch (_) {}
+                });
+              }
+              return origSend.apply(this, arguments);
+            };
+          }
         })();
     "#;
-    let p_ready = proxy.clone();
+    let p_ipc = proxy.clone();
     let builder = WebViewBuilder::new_with_web_context(&mut context)
         .with_url("https://soundcloud.com/discover")
         .with_initialization_script(ready_script)
         .with_ipc_handler(move |req| {
             let body = req.body();
             if body == "__ready__" {
-                let _ = p_ready.send_event("__ready__".to_string());
+                let _ = p_ipc.send_event("__ready__".to_string());
             } else {
-                let mut out = std::io::stdout();
-                let _ = writeln!(out, "{body}");
-                let _ = out.flush();
+                let _ = p_ipc.send_event(format!("__ipc__:{body}"));
             }
         });
     #[cfg(target_os = "linux")]
@@ -367,11 +413,26 @@ pub fn run_bridge() {
     };
     #[cfg(not(target_os = "linux"))]
     let built = builder.build(&window);
-    let webview = match built
-    {
+    let webview = match built {
         Ok(w) => w,
         Err(_) => std::process::exit(2),
     };
+
+    fn extract_dd_value(cookie_str: &str) -> Option<String> {
+        let rest = cookie_str.split("datadome=").nth(1)?;
+        let val = rest.split(';').next()?.trim();
+        if val.is_empty() {
+            None
+        } else {
+            Some(val.to_string())
+        }
+    }
+
+    fn emit_stdout(val: &serde_json::Value) {
+        let mut out = std::io::stdout();
+        let _ = writeln!(out, "{val}");
+        let _ = out.flush();
+    }
 
     fn script(cmd: &str, datadome: Option<&str>) -> Option<String> {
         let v: serde_json::Value = serde_json::from_str(cmd).ok()?;
@@ -411,7 +472,17 @@ pub fn run_bridge() {
                     headers,
                     body: reqBody
                   }});
-                  window.ipc.postMessage(JSON.stringify({{ id: {id}, status: r.status }}));
+                  let captcha_url = null;
+                  if (r.status === 403) {{
+                    try {{
+                      const txt = await r.text();
+                      const j = JSON.parse(txt);
+                      if (j && typeof j.url === 'string' && j.url.includes('captcha-delivery.com')) {{
+                        captcha_url = j.url;
+                      }}
+                    }} catch (_) {{}}
+                  }}
+                  window.ipc.postMessage(JSON.stringify({{ id: {id}, status: r.status, captcha_url, dd_len: dd ? dd.length : 0 }}));
                 }} catch (e) {{
                   window.ipc.postMessage(JSON.stringify({{ id: {id}, error: String(e) }}));
                 }}
@@ -427,36 +498,164 @@ pub fn run_bridge() {
             .map(|c| c.value().to_string())
     };
 
+    struct ActiveCaptcha {
+        cmd: String,
+        id: u64,
+        started_at: std::time::Instant,
+    }
+
     let mut ready = false;
-    let mut queue: Vec<String> = Vec::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    let mut in_flight: HashMap<u64, String> = HashMap::new();
+    let mut retried_ids: HashSet<u64> = HashSet::new();
+    let mut active_captcha: Option<ActiveCaptcha> = None;
+    let mut pending_dd_cookie: Option<String> = None;
+    let mut override_dd: Option<String> = None;
     let mut last_activity = std::time::Instant::now();
     let idle = Duration::from_secs(BRIDGE_IDLE_SECS);
+    let captcha_timeout = Duration::from_secs(110);
+
     event_loop.run(move |event, _, control_flow| {
         let _keep_window_alive = &window;
-        // close if there were no requests for a while: don't keep a browser in memory
-        if last_activity.elapsed() >= idle && queue.is_empty() {
-            std::process::exit(0);
-        }
-        *control_flow = ControlFlow::WaitUntil(last_activity + idle);
-        if let Event::UserEvent(cmd) = event {
-            last_activity = std::time::Instant::now();
+        if let Some(cap) = active_captcha.as_ref() {
+            if cap.started_at.elapsed() >= captcha_timeout {
+                let cap = active_captcha.take().unwrap();
+                eprintln!("[bridge] tempo esgotado aguardando captcha");
+                emit_stdout(&serde_json::json!({ "id": cap.id, "status": 403 }));
+                window.set_visible(false);
+                ready = false;
+                let _ = webview.load_url("https://soundcloud.com/discover");
+                last_activity = std::time::Instant::now();
+                *control_flow = ControlFlow::WaitUntil(last_activity + idle);
+                return;
+            }
+            *control_flow = ControlFlow::WaitUntil(std::time::Instant::now() + Duration::from_millis(500));
+        } else {
+            // close if there were no requests for a while: don't keep a browser in memory
+            if last_activity.elapsed() >= idle && queue.is_empty() && in_flight.is_empty() {
+                std::process::exit(0);
+            }
             *control_flow = ControlFlow::WaitUntil(last_activity + idle);
-            if cmd == "__ready__" {
-                ready = true;
-                let dd = get_datadome(&webview);
-                for c in queue.drain(..) {
-                    if let Some(js) = script(&c, dd.as_deref()) {
+        }
+
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                window.set_visible(false);
+                if let Some(cap) = active_captcha.take() {
+                    eprintln!("[bridge] janela de captcha fechada sem concluir verificacao");
+                    emit_stdout(&serde_json::json!({ "id": cap.id, "status": 403 }));
+                    ready = false;
+                    let _ = webview.load_url("https://soundcloud.com/discover");
+                    last_activity = std::time::Instant::now();
+                }
+            }
+            Event::UserEvent(cmd) => {
+                last_activity = std::time::Instant::now();
+                if cmd == "__ready__" {
+                    ready = true;
+                    // Persist refreshed datadome cookie into soundcloud.com if captured from captcha JSON
+                    if let Some(raw_cookie) = pending_dd_cookie.take() {
+                        let safe_cookie = raw_cookie
+                            .split(';')
+                            .filter(|p| !p.trim().eq_ignore_ascii_case("HttpOnly"))
+                            .collect::<Vec<_>>()
+                            .join(";");
+                        if let Ok(js_val) = serde_json::to_string(&safe_cookie) {
+                            let _ = webview.evaluate_script(&format!("try {{ document.cookie = {js_val}; }} catch (_) {{}}"));
+                        }
+                    }
+                    let dd = override_dd.clone().or_else(|| get_datadome(&webview));
+                    while let Some(c) = queue.pop_front() {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&c) {
+                            if let Some(id) = v["id"].as_u64() {
+                                in_flight.insert(id, c.clone());
+                            }
+                        }
+                        if let Some(js) = script(&c, dd.as_deref()) {
+                            let _ = webview.evaluate_script(&js);
+                        }
+                    }
+                } else if let Some(ipc_body) = cmd.strip_prefix("__ipc__:") {
+                    let Ok(v) = serde_json::from_str::<serde_json::Value>(ipc_body) else {
+                        return;
+                    };
+                    // 1) Captcha delivered refreshed datadome cookie via postMessage or /captcha/check JSON
+                    if let Some(cookie_str) = v["__dd_cookie__"].as_str() {
+                        let src = v["__dd_src__"].as_str().unwrap_or("unknown");
+                        if let Some(val) = extract_dd_value(cookie_str) {
+                            if let Some(cap) = active_captcha.take() {
+                                eprintln!("[bridge] captcha resolvido ({src}, dd_len={}); reenviando requisicao", val.len());
+                                override_dd = Some(val);
+                                pending_dd_cookie = Some(cookie_str.to_string());
+                                window.set_visible(false);
+                                ready = false;
+                                retried_ids.insert(cap.id);
+                                queue.push_front(cap.cmd);
+                                let _ = webview.load_url("https://soundcloud.com/discover");
+                            }
+                        }
+                        return;
+                    }
+                    // 2) Normal fetch response
+                    let Some(id) = v["id"].as_u64() else { return };
+                    let status = v["status"].as_u64();
+                    let dd_len = v["dd_len"].as_u64().unwrap_or(0);
+                    let captcha_url = v["captcha_url"]
+                        .as_str()
+                        .filter(|u| u.starts_with("https://") && u.contains("captcha-delivery.com"));
+                    let orig_cmd = in_flight.remove(&id);
+                    let was_retry = retried_ids.contains(&id);
+
+                    if was_retry {
+                        eprintln!("[bridge] resposta apos captcha: id={id} status={} dd_len={dd_len} has_captcha={}", status.unwrap_or(0), captcha_url.is_some());
+                    }
+
+                    if status == Some(403) && captcha_url.is_some() && !was_retry {
+                        if let (Some(cap_url), Some(orig)) = (captcha_url, orig_cmd) {
+                            if active_captcha.is_none() {
+                                eprintln!("[bridge] DataDome captcha detectado (dd_len={dd_len}); abrindo verificacao");
+                                window.set_title("SCloud — Verificação SoundCloud");
+                                window.set_visible(true);
+                                window.set_focus();
+                                let _ = webview.load_url(cap_url);
+                                active_captcha = Some(ActiveCaptcha {
+                                    cmd: orig,
+                                    id,
+                                    started_at: std::time::Instant::now(),
+                                });
+                            } else {
+                                // Captcha already open for another request; re-queue to run after it completes
+                                retried_ids.insert(id);
+                                queue.push_back(orig);
+                            }
+                            return;
+                        }
+                    }
+
+                    retried_ids.remove(&id);
+                    if let Some(err) = v["error"].as_str() {
+                        emit_stdout(&serde_json::json!({ "id": id, "error": err }));
+                    } else {
+                        emit_stdout(&serde_json::json!({ "id": id, "status": status.unwrap_or(0) }));
+                    }
+                } else if ready && active_captcha.is_none() {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&cmd) {
+                        if let Some(id) = v["id"].as_u64() {
+                            in_flight.insert(id, cmd.clone());
+                        }
+                    }
+                    let dd = override_dd.clone().or_else(|| get_datadome(&webview));
+                    if let Some(js) = script(&cmd, dd.as_deref()) {
                         let _ = webview.evaluate_script(&js);
                     }
+                } else {
+                    queue.push_back(cmd);
                 }
-            } else if ready {
-                let dd = get_datadome(&webview);
-                if let Some(js) = script(&cmd, dd.as_deref()) {
-                    let _ = webview.evaluate_script(&js);
-                }
-            } else {
-                queue.push(cmd);
             }
+            _ => {}
         }
     });
 }

@@ -1876,14 +1876,14 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(450));
         }
         if playing {
-            // ~3 frames per second: noticeable, but doesn't strain the taskbar (or TranslucentTB etc.)
-            if self.icon_frame.is_none() || self.icon_changed.elapsed() >= Duration::from_millis(320) {
+            // ~1.5 frames per second: gentle animation with half the CPU wakeups
+            if self.icon_frame.is_none() || self.icon_changed.elapsed() >= Duration::from_millis(650) {
                 let next = self.icon_frame.map_or(0, |f| (f + 1) % 8);
                 self.icon_frame = Some(next);
                 self.icon_changed = Instant::now();
                 set_icon(ctx, frame, &frames, next + 1);
             }
-            ctx.request_repaint_after(Duration::from_millis(320));
+            ctx.request_repaint_after(Duration::from_millis(650));
         } else if self.icon_frame.take().is_some() {
             set_icon(ctx, frame, &frames, 0);
         }
@@ -1950,7 +1950,14 @@ impl App {
 
     // ================= Discord =================
 
-    fn sync_discord(&mut self) {
+    fn sync_discord(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let last_check: Option<Instant> =
+            ctx.data(|d| d.get_temp(egui::Id::new("last-discord-sync")));
+        if last_check.is_some_and(|t| now.duration_since(t) < Duration::from_millis(800)) {
+            return;
+        }
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("last-discord-sync"), now));
         let active = self.loaded_at.is_some() || self.loading_stream;
         let desired = match (&self.player, self.current_track(), active) {
             (Some(p), Some(t), true) if self.discord_enabled => Some(Presence {
@@ -2234,7 +2241,6 @@ impl App {
         let rect = ui.max_rect();
         let ctx = ui.ctx().clone();
         let time = ui.input(|i| i.time) as f32;
-        ctx.request_repaint_after(Duration::from_millis(33));
         if ui.input(|i| i.pointer.delta() != Vec2::ZERO || i.pointer.any_pressed()) {
             self.relax_mouse = Instant::now();
         }
@@ -2245,6 +2251,11 @@ impl App {
         }
         let track = self.current_track().cloned();
         let playing = self.player.as_ref().is_some_and(|p| !p.is_paused()) && self.loaded_at.is_some();
+        if playing || idle < 2.5 {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(1000));
+        }
         let live = ctx.animate_bool_with_time(ui.id().with("relax-live"), playing, 0.8);
         let (pos, dur) = self.player.as_ref().map_or((0.0, 0.0), |p| (p.position(), p.duration()));
         let p = ui.painter().with_clip_rect(rect);
@@ -2479,7 +2490,9 @@ impl App {
             && self.current_track().is_some()
             && self.player.as_ref().is_some_and(|p| !p.is_paused());
         let live = ui.ctx().animate_bool_with_time(ui.id().with("wave-live"), playing_wave, 0.8);
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
+        if playing_wave {
+            ui.ctx().request_repaint_after(Duration::from_millis(120));
+        }
 
         // ---- background and blobs ----
         let p = ui.painter().with_clip_rect(rect);
@@ -4132,7 +4145,14 @@ impl App {
     }
 
     /// Windows system media overlay: title, artwork, state; updated on track change/pause.
-    fn sync_media(&mut self, _ctx: &egui::Context) {
+    fn sync_media(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let last_check: Option<Instant> =
+            ctx.data(|d| d.get_temp(egui::Id::new("last-media-sync")));
+        if last_check.is_some_and(|t| now.duration_since(t) < Duration::from_millis(450)) {
+            return;
+        }
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("last-media-sync"), now));
         let paused = self.player.as_ref().map_or(true, |p| p.is_paused()) || self.loaded_at.is_none();
         let pos = self.player.as_ref().map_or(0.0, |p| p.position());
         let dur = self.player.as_ref().map_or(0.0, |p| p.duration());
@@ -5546,19 +5566,33 @@ impl eframe::App for App {
         if self.current.is_some() {
             let playing = self.player.as_ref().is_some_and(|p| !p.is_paused()) && self.loaded_at.is_some();
             let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
-            // ~30 fps while playing and the window is focused (smooth waveform), otherwise 4 fps
-            let ms = if playing && focused { 33 } else { 250 };
+            // ~5 fps while playing and focused, otherwise 2 fps
+            let ms = if playing && focused { 200 } else { 500 };
             ctx.request_repaint_after(Duration::from_millis(ms));
         }
-        self.sync_discord();
+        self.sync_discord(ctx);
 
         let mut actions = Vec::new();
         self.hotkeys(ctx, &mut actions);
-        // playlist list for the right-click menu (the menu is drawn in free functions)
-        let names: Vec<(u64, String)> =
-            self.library.playlists.iter().map(|p| (p.id, p.name.clone())).collect();
+        // Only rebuild playlist-names menu cache when the playlist list changes.
+        let pl_sig: (usize, u64) = (
+            self.library.playlists.len(),
+            self.library
+                .playlists
+                .iter()
+                .fold(0u64, |acc, p| acc.wrapping_mul(31).wrapping_add(p.id).wrapping_add(p.name.len() as u64)),
+        );
+        let prev_sig: Option<(usize, u64)> =
+            ctx.data(|d| d.get_temp(egui::Id::new("playlist-names-sig")));
+        if prev_sig != Some(pl_sig) {
+            let names: Vec<(u64, String)> =
+                self.library.playlists.iter().map(|p| (p.id, p.name.clone())).collect();
+            ctx.data_mut(|d| {
+                d.insert_temp(egui::Id::new("playlist-names-sig"), pl_sig);
+                d.insert_temp(egui::Id::new("playlist-names"), names);
+            });
+        }
         ctx.data_mut(|d| {
-            d.insert_temp(egui::Id::new("playlist-names"), names);
             d.insert_temp(egui::Id::new("menu-playlist"), None::<u64>);
         });
         let paused_now = self.player.as_ref().map_or(true, |p| p.is_paused());
@@ -5846,32 +5880,49 @@ fn paint_background(
     if p.grad.iter().all(|c| *c == p.grad[0]) {
         painter.rect_filled(r, 0.0, p.grad[0].gamma_multiply(a));
     } else {
-        // angled gradient (like CSS: 180° = top to bottom), 16×16 grid
-        let ang = p.angle.to_radians();
-        let dir = Vec2::new(ang.sin(), -ang.cos());
-        let half = (r.width() * dir.x.abs() + r.height() * dir.y.abs()) / 2.0;
-        let c = r.center();
-        let n = 16u32;
-        let mut mesh = egui::Mesh::default();
-        for iy in 0..=n {
-            for ix in 0..=n {
-                let pt = Pos2::new(
-                    r.left() + r.width() * ix as f32 / n as f32,
-                    r.top() + r.height() * iy as f32 / n as f32,
-                );
-                let t = 0.5 + (pt - c).dot(dir) / (2.0 * half.max(1.0));
-                mesh.colored_vertex(pt, theme::grad_at(&p.grad, t).gamma_multiply(a));
+        // Cache angled gradient as a tiny 64×64 linear-filtered texture (1 quad/frame instead of 512 triangles).
+        let key = (
+            p.grad,
+            p.angle.to_bits(),
+            a.to_bits(),
+            (r.width() / r.height().max(1.0) * 100.0).round() as i32,
+        );
+        let cache_id = egui::Id::new("bg-grad-tex-cache");
+        let cached: Option<(( [Color32; theme::N], u32, u32, i32 ), egui::TextureHandle)> =
+            ctx.data(|d| d.get_temp(cache_id));
+        let tex = match cached {
+            Some((k, h)) if k == key => h,
+            _ => {
+                let sz = 64usize;
+                let ang = p.angle.to_radians();
+                let dir = Vec2::new(ang.sin(), -ang.cos());
+                let aspect = (r.width() / r.height().max(1.0)).max(0.1);
+                let (rw, rh) = (aspect, 1.0_f32);
+                let half = (rw * dir.x.abs() + rh * dir.y.abs()) / 2.0;
+                let mut pixels = Vec::with_capacity(sz * sz);
+                for iy in 0..sz {
+                    let y = ((iy as f32 + 0.5) / sz as f32 - 0.5) * rh;
+                    for ix in 0..sz {
+                        let x = ((ix as f32 + 0.5) / sz as f32 - 0.5) * rw;
+                        let t = 0.5 + (x * dir.x + y * dir.y) / (2.0 * half.max(1e-4));
+                        pixels.push(theme::grad_at(&p.grad, t).gamma_multiply(a));
+                    }
+                }
+                let img = egui::ColorImage {
+                    size: [sz, sz],
+                    pixels,
+                };
+                let h = ctx.load_texture("bg-grad-cached", img, egui::TextureOptions::LINEAR);
+                ctx.data_mut(|d| d.insert_temp(cache_id, (key, h.clone())));
+                h
             }
-        }
-        let w = n + 1;
-        for iy in 0..n {
-            for ix in 0..n {
-                let i = iy * w + ix;
-                mesh.add_triangle(i, i + 1, i + w + 1);
-                mesh.add_triangle(i, i + w + 1, i + w);
-            }
-        }
-        painter.add(egui::Shape::mesh(mesh));
+        };
+        painter.image(
+            tex.id(),
+            r,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
     }
     // Custom background image layer
     if let Some(tex) = bg_tex {
@@ -6140,7 +6191,7 @@ enum LyricsClick {
 fn synced_lyrics(ui: &mut Ui, lines: &[(f64, String)], pos: f64) -> Option<LyricsClick> {
     let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click());
     let ctx = ui.ctx().clone();
-    ctx.request_repaint_after(std::time::Duration::from_millis(33));
+    ctx.request_repaint_after(std::time::Duration::from_millis(150));
     let now = pos + 0.15;
     let cur = lines.iter().rposition(|(t, _)| *t <= now);
     let wrap_w = (rect.width() - 40.0).clamp(200.0, 900.0);
@@ -7665,7 +7716,7 @@ fn waveform_seek(
     let head = (played * n as f32) as usize;
     let time = ui.input(|i| i.time) as f32;
     if playing {
-        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        ctx.request_repaint_after(std::time::Duration::from_millis(120));
     }
     for i in 0..n {
         let f = i as f32 / n as f32;

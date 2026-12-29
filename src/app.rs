@@ -812,6 +812,8 @@ impl App {
         self.current = Some(idx);
         if self.wave.is_some() {
             wave::mark_playing_track(track.id);
+        } else {
+            wave::record_manual_play(&track);
         }
         self.loading_stream = true;
         self.loaded_at = None;
@@ -984,7 +986,10 @@ impl App {
                         }
                     }
                 }
-                Msg::Waveform(id, samples) => self.waveform = Some((id, samples)),
+                Msg::Waveform(id, samples) => {
+                    wave::record_waveform(id, &samples);
+                    self.waveform = Some((id, samples));
+                }
                 Msg::StatsProgress(n) => self.stats_progress = n,
                 Msg::StatsDone(r) => {
                     self.stats_loading = false;

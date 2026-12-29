@@ -155,8 +155,12 @@ pub struct Profile {
     soft_recent: HashMap<u64, f32>,
     /// artists that just played: don't repeat them back to back
     recent_artists: HashSet<String>,
-    /// normalized sparse taste embedding vector (title/genre tokens + artist co-occurrence)
+    /// blended sparse taste embedding vector (short-term + long-term)
     taste_vec: HashMap<String, f32>,
+    /// artist co-occurrence / PPMI-like bridge weights built from playlists & history windows
+    cooc_artists: HashMap<String, f32>,
+    /// dominant Unicode script in user's library (latin/cyrillic/cjk/arabic)
+    dominant_script: &'static str,
     /// track IDs that appear alongside liked/played tracks in user playlists
     playlist_tracks: HashSet<u64>,
     /// last played track (for transition sequence bonus)
@@ -431,35 +435,242 @@ fn cosine_sim(a: &HashMap<String, f32>, b: &HashMap<String, f32>) -> f32 {
         .clamp(0.0, 1.0)
 }
 
-fn build_taste_embedding(lib: &Library) -> HashMap<String, f32> {
-    let mut acc: HashMap<String, f32> = HashMap::new();
+/// Multi-timescale taste embedding: blends short-term (recent plays) & long-term (likes/playlists).
+fn build_taste_embedding(lib: &Library, kind: WaveKind) -> HashMap<String, f32> {
+    let mut short_acc: HashMap<String, f32> = HashMap::new();
+    let mut long_acc: HashMap<String, f32> = HashMap::new();
+
+    for (i, t) in lib.history.iter().take(20).enumerate() {
+        let w = 1.0 - (i as f32 / 25.0).min(0.75);
+        for (k, v) in track_embedding(t) {
+            *short_acc.entry(k).or_default() += v * w;
+        }
+    }
     for (i, t) in lib.likes.iter().take(200).enumerate() {
         let w = 1.5 * (1.0 - (i as f32 / 300.0)).max(0.3);
         for (k, v) in track_embedding(t) {
-            *acc.entry(k).or_default() += v * w;
+            *long_acc.entry(k).or_default() += v * w;
         }
     }
-    // User-curated playlists are a very strong co-occurrence signal
     for pl in &lib.playlists {
         for t in pl.tracks.iter().take(100) {
             for (k, v) in track_embedding(t) {
-                *acc.entry(k).or_default() += v * 1.1;
+                *long_acc.entry(k).or_default() += v * 1.1;
             }
         }
     }
-    for (i, t) in lib.history.iter().take(100).enumerate() {
-        let w = 0.8 * (1.0 - (i as f32 / 150.0)).max(0.2);
+    for (i, t) in lib.history.iter().skip(20).take(100).enumerate() {
+        let w = 0.7 * (1.0 - (i as f32 / 150.0)).max(0.2);
         for (k, v) in track_embedding(t) {
-            *acc.entry(k).or_default() += v * w;
+            *long_acc.entry(k).or_default() += v * w;
         }
     }
-    let norm2: f32 = acc.values().map(|v| v * v).sum::<f32>().sqrt();
-    if norm2 > 0.0 {
-        for v in acc.values_mut() {
-            *v /= norm2;
+
+    // Blend ratio depends on WaveKind
+    let (sw, lw) = match kind {
+        WaveKind::Day => (0.65f32, 0.35f32),
+        WaveKind::Taste => (0.25, 0.75),
+        WaveKind::Radio => (0.50, 0.50),
+    };
+    let normalize = |m: &mut HashMap<String, f32>| {
+        let n: f32 = m.values().map(|v| v * v).sum::<f32>().sqrt();
+        if n > 0.0 {
+            for v in m.values_mut() {
+                *v /= n;
+            }
+        }
+    };
+    normalize(&mut short_acc);
+    normalize(&mut long_acc);
+
+    let mut acc: HashMap<String, f32> = HashMap::new();
+    for (k, v) in short_acc {
+        *acc.entry(k).or_default() += v * sw;
+    }
+    for (k, v) in long_acc {
+        *acc.entry(k).or_default() += v * lw;
+    }
+    // Fold in any manual play anchor from current session
+    if let Ok(s) = session_state().lock() {
+        if let Some(anchor) = &s.manual_anchor {
+            for (k, v) in track_embedding(anchor) {
+                *acc.entry(k).or_default() += v * 0.45;
+            }
         }
     }
+    normalize(&mut acc);
     acc
+}
+
+/// Lightweight Item2Vec-style artist co-occurrence (PPMI-inspired) from playlists & session history windows.
+fn build_artist_cooc(lib: &Library) -> HashMap<String, f32> {
+    let mut freq: HashMap<String, f32> = HashMap::new();
+    let mut total = 0.0f32;
+    let seed_set: HashSet<String> = lib
+        .history
+        .iter()
+        .take(15)
+        .chain(lib.likes.iter().take(30))
+        .flat_map(track_artists)
+        .collect();
+
+    // Playlist co-occurrence: strong semantic link
+    for pl in &lib.playlists {
+        let arts: HashSet<String> = pl.tracks.iter().flat_map(track_artists).collect();
+        let has_seed = arts.iter().any(|a| seed_set.contains(a));
+        if has_seed {
+            for a in arts {
+                if !seed_set.contains(&a) {
+                    *freq.entry(a).or_default() += 1.2;
+                    total += 1.2;
+                }
+            }
+        }
+    }
+    // Sliding history windows (size 4)
+    for win in lib.history.windows(4).take(120) {
+        let arts: HashSet<String> = win.iter().flat_map(track_artists).collect();
+        if arts.iter().any(|a| seed_set.contains(a)) {
+            for a in arts {
+                if !seed_set.contains(&a) {
+                    *freq.entry(a).or_default() += 0.4;
+                    total += 0.4;
+                }
+            }
+        }
+    }
+    if total > 0.0 {
+        for v in freq.values_mut() {
+            // Smooth log weight capped to [0, 1]
+            *v = (1.0 + *v).ln().min(1.0);
+        }
+    }
+    freq
+}
+
+fn detect_script(s: &str) -> &'static str {
+    let (mut latin, mut cyr, mut cjk, mut arab) = (0u32, 0u32, 0u32, 0u32);
+    for ch in s.chars() {
+        let c = ch as u32;
+        if ('a'..='z').contains(&ch.to_ascii_lowercase()) {
+            latin += 1;
+        } else if (0x0400..=0x04FF).contains(&c) {
+            cyr += 1;
+        } else if (0x3040..=0x9FFF).contains(&c) || (0xAC00..=0xD7AF).contains(&c) {
+            cjk += 1;
+        } else if (0x0600..=0x06FF).contains(&c) {
+            arab += 1;
+        }
+    }
+    let m = latin.max(cyr).max(cjk).max(arab);
+    if m == 0 {
+        "latin"
+    } else if m == latin {
+        "latin"
+    } else if m == cyr {
+        "cyrillic"
+    } else if m == cjk {
+        "cjk"
+    } else {
+        "arabic"
+    }
+}
+
+fn dominant_library_script(lib: &Library) -> &'static str {
+    let mut counts: HashMap<&'static str, u32> = HashMap::new();
+    for t in lib.likes.iter().take(60).chain(lib.history.iter().take(40)) {
+        *counts.entry(detect_script(&t.title())).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .max_by_key(|(_, c)| *c)
+        .map(|(k, _)| k)
+        .unwrap_or("latin")
+}
+
+/// Extract acoustic energy features from SoundCloud's ~1800-point waveform JSON (no extra API call).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct WaveformStats {
+    pub rms_energy: f32,
+    pub intro_frac: f32,
+    pub dynamic_range: f32,
+}
+
+pub fn analyze_waveform(samples: &[f32]) -> WaveformStats {
+    if samples.is_empty() {
+        return WaveformStats::default();
+    }
+    let n = samples.len() as f32;
+    let sum_sq: f32 = samples.iter().map(|v| v * v).sum();
+    let rms = (sum_sq / n).sqrt().clamp(0.0, 1.0);
+    let mean: f32 = samples.iter().sum::<f32>() / n;
+    let var: f32 = samples.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n;
+    let dyn_range = var.sqrt().clamp(0.0, 1.0);
+    let threshold = (rms * 0.55).max(0.05);
+    let intro_idx = samples
+        .iter()
+        .position(|v| *v >= threshold)
+        .unwrap_or(samples.len());
+    let intro_frac = (intro_idx as f32 / n).clamp(0.0, 1.0);
+    WaveformStats {
+        rms_energy: rms,
+        intro_frac,
+        dynamic_range: dyn_range,
+    }
+}
+
+/// Persist analyzed waveform stats for a track when `Msg::Waveform` finishes loading in `app.rs`.
+pub fn record_waveform(track_id: u64, samples: &[f32]) {
+    if samples.len() < 10 {
+        return;
+    }
+    let stats = analyze_waveform(samples);
+    let mut model = WaveModel::load();
+    if model.track_energy.len() > 1000 {
+        // Keep bounded size on disk
+        if let Some(k) = model.track_energy.keys().next().copied() {
+            model.track_energy.remove(&k);
+        }
+    }
+    model.track_energy.insert(track_id, stats);
+    model.save();
+}
+
+/// Record explicit manual click (stronger intent than autoplay).
+pub fn record_manual_play(t: &Track) {
+    if let Ok(mut s) = session_state().lock() {
+        s.last_active_unix = now_unix();
+        s.manual_anchor = Some(t.clone());
+    }
+}
+
+/// Genre-aware early-skip thresholds (strong_sec, light_sec).
+/// Electronic/ambient/house/phonk intros are longer than trap/pop.
+fn genre_skip_thresholds(genre: Option<&str>) -> (f64, f64) {
+    let g = genre.unwrap_or("").trim().to_lowercase();
+    if [
+        "house",
+        "techno",
+        "ambient",
+        "trance",
+        "electronic",
+        "edm",
+        "dubstep",
+        "deep",
+        "minimal",
+        "dnb",
+        "drum",
+        "phonk",
+        "classical",
+        "jazz",
+    ]
+    .iter()
+    .any(|k| g.contains(k))
+    {
+        (14.0, 32.0)
+    } else {
+        (8.0, 25.0)
+    }
 }
 
 /// Detect low-quality SoundCloud uploads (crowd recordings, snippets, leaks, full albums).
@@ -520,6 +731,7 @@ struct SessionState {
     avoid_genres: HashSet<String>,
     avoid_artists: HashSet<String>,
     last_track: Option<Track>,
+    manual_anchor: Option<Track>,
     last_active_unix: u64,
     last_features: Option<(u64, [f32; 8], u8, char)>,
 }
@@ -584,8 +796,21 @@ pub fn classify_listen(pos_sec: f64, dur_sec: f64, finished: bool) -> (f32, f32,
 
 /// Record a track skip or partial listen from `app.rs` (returns artist delta to apply in `Library`).
 pub fn record_skip_or_listen(t: &Track, pos_sec: f64, dur_sec: f64, liked_artist_count: u32) -> f32 {
-    let (target, raw_artist_delta, is_early_skip, is_strong_skip) =
-        classify_listen(pos_sec, dur_sec, false);
+    let (strong_thr, light_thr) = genre_skip_thresholds(t.genre.as_deref());
+    let frac = if dur_sec > 1.0 {
+        (pos_sec / dur_sec).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (target, raw_artist_delta, is_early_skip, is_strong_skip): (f32, f32, bool, bool) = if pos_sec < strong_thr {
+        (-1.0, -0.25, true, true)
+    } else if pos_sec < light_thr && frac < 0.25 {
+        (-0.4, -0.12, true, false)
+    } else if frac >= 0.80 {
+        (0.75, 0.40, false, false)
+    } else {
+        (0.0, 0.0, false, false)
+    };
     // Protect artists the user genuinely likes from getting burned by one skipped track
     let artist_delta = if raw_artist_delta < 0.0 && liked_artist_count >= 2 {
         raw_artist_delta * 0.35
@@ -841,6 +1066,9 @@ pub struct WaveModel {
     /// Transition sequence weights: from_key -> (to_key -> weight)
     #[serde(default)]
     pub transitions: HashMap<String, HashMap<String, f32>>,
+    /// Cached waveform acoustic stats (RMS energy, intro length, dynamic range)
+    #[serde(default)]
+    pub track_energy: HashMap<u64, WaveformStats>,
 }
 
 impl Default for WaveModel {
@@ -857,6 +1085,7 @@ impl Default for WaveModel {
             track_replays: HashMap::new(),
             slot_genres: HashMap::new(),
             transitions: HashMap::new(),
+            track_energy: HashMap::new(),
         }
     }
 }
@@ -935,14 +1164,19 @@ impl WaveModel {
         ab.total_listen_sec += listen_sec.max(0.0);
     }
 
-    /// UCB1 exploration bonus for a candidate source.
-    fn ucb_bonus(&self, src: u8) -> f32 {
+    /// UCB1 exploration bonus for a candidate source, calibrated by WaveMode temperature.
+    fn ucb_bonus_for_mode(&self, src: u8, mode: WaveMode) -> f32 {
         let s = (src as usize).min(3);
         let total: u32 = self.src_pulls.iter().sum::<u32>().max(1);
         let pulls = self.src_pulls[s].max(1) as f32;
         let mean = self.src_rewards[s] / pulls;
-        let explore = 0.25 * ((total as f32 + 1.0).ln() / pulls).sqrt();
-        (mean * 0.35 + explore).clamp(0.0, 0.65)
+        let c = match mode {
+            WaveMode::Discover => 0.42,
+            WaveMode::Favorite => 0.12,
+            _ => 0.25,
+        };
+        let explore = c * ((total as f32 + 1.0).ln() / pulls).sqrt();
+        (mean * 0.35 + explore).clamp(0.0, 0.85)
     }
 
     pub fn ab_summary(&self) -> String {
@@ -1161,7 +1395,9 @@ impl Profile {
             .chain(lib.history.iter().take(6))
             .flat_map(track_artists)
             .collect();
-        let taste_vec = build_taste_embedding(lib);
+        let taste_vec = build_taste_embedding(lib, kind);
+        let cooc_artists = build_artist_cooc(lib);
+        let dominant_script = dominant_library_script(lib);
         let playlist_tracks: HashSet<u64> = lib
             .playlists
             .iter()
@@ -1190,6 +1426,8 @@ impl Profile {
             soft_recent,
             recent_artists,
             taste_vec,
+            cooc_artists,
+            dominant_script,
             playlist_tracks,
             last_track_key,
             artist_like_counts,
@@ -1427,7 +1665,7 @@ pub fn generate(api: &Client, p: &Profile, count: usize) -> Vec<Track> {
                 .zip(feat_vec.iter())
                 .map(|(a, b)| a * b)
                 .sum::<f32>()
-                + model.ucb_bonus(src)
+                + model.ucb_bonus_for_mode(src, p.mode)
                 + rand_f32() * 0.15 // tiny tie-breaker; exploration handled by UCB1
         } else {
             src_base
@@ -1439,6 +1677,35 @@ pub fn generate(api: &Client, p: &Profile, count: usize) -> Vec<Track> {
                 + mood_match * 1.4
                 + rand_f32() * 0.75
         };
+
+        // Co-occurrence bridge artist bonus (PPMI-style from playlists & history windows)
+        let cooc_bonus = arts
+            .iter()
+            .filter_map(|a| p.cooc_artists.get(a).copied())
+            .fold(0.0f32, f32::max);
+        score += cooc_bonus * 0.45;
+
+        // Waveform energy alignment for Calm / Energetic when cached stats exist
+        if let Some(ws) = model.track_energy.get(&t.id) {
+            match p.mode {
+                WaveMode::Calm if ws.rms_energy < 0.38 => score += 0.45,
+                WaveMode::Calm if ws.rms_energy > 0.65 => score -= 0.45,
+                WaveMode::Energetic if ws.rms_energy > 0.55 => score += 0.45,
+                WaveMode::Energetic if ws.rms_energy < 0.30 => score -= 0.45,
+                _ => {}
+            }
+            if ws.intro_frac > 0.25 {
+                score -= 0.3; // long silence / dead intro
+            }
+        }
+
+        // Script / language consistency (gentle nudge, relaxed in Discover)
+        let sc = detect_script(&t.title());
+        if sc == p.dominant_script {
+            score += 0.12;
+        } else if p.mode != WaveMode::Discover {
+            score -= 0.20;
+        }
 
         // Anti-junk SoundCloud upload filter (crowd rips, snippets, leaks, full albums)
         if is_junk_upload(&t) && !p.playlist_tracks.contains(&t.id) {
@@ -1524,7 +1791,18 @@ pub fn generate(api: &Client, p: &Profile, count: usize) -> Vec<Track> {
     let mut per_artist: HashMap<String, u8> = HashMap::new();
     let mut out: Vec<Track> = Vec::new();
     if use_learned_mmr {
-        // MMR greedy selection: λ * relevance - (1 - λ) * max_sim(t, selected)
+        // Z-score normalize relevance before MMR so feature scales never swallow diversity penalty
+        if pool.len() > 1 {
+            let n = pool.len() as f32;
+            let mean = pool.iter().map(|(r, _)| *r).sum::<f32>() / n;
+            let std = (pool.iter().map(|(r, _)| (*r - mean).powi(2)).sum::<f32>() / n)
+                .sqrt()
+                .max(0.15);
+            for (r, _) in &mut pool {
+                *r = (*r - mean) / std;
+            }
+        }
+        // MMR greedy selection: λ * z_relevance - (1 - λ) * max_sim(t, selected)
         let lambda = 0.72f32;
         while out.len() < count && !pool.is_empty() {
             let mut best_idx = None;
@@ -1657,5 +1935,15 @@ mod tests {
         let clean = track("Artist", "Song");
         assert!(is_junk_upload(&junk));
         assert!(!is_junk_upload(&clean));
+    }
+
+    #[test]
+    fn waveform_and_script_and_thresholds_work() {
+        let calm = vec![0.1f32; 200];
+        let loud = vec![0.8f32; 200];
+        assert!(analyze_waveform(&loud).rms_energy > analyze_waveform(&calm).rms_energy);
+        assert_eq!(detect_script("Night Drive"), "latin");
+        assert_eq!(detect_script("Ночной Драйв"), "cyrillic");
+        assert!(genre_skip_thresholds(Some("Deep House")).0 > genre_skip_thresholds(Some("Trap")).0);
     }
 }

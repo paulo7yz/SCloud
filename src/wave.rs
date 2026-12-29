@@ -134,7 +134,7 @@ impl WaveMode {
             t.genre.as_deref().unwrap_or("").to_lowercase(),
             t.title().to_lowercase()
         );
-        self.keywords().iter().any(|k| hay.contains(k))
+        self.keywords().iter().any(|k| has_word(&hay, k))
     }
 }
 
@@ -167,6 +167,15 @@ pub struct Profile {
     last_track_key: Option<String>,
     /// artist -> number of liked tracks (protects loved artists from single-track skips)
     artist_like_counts: HashMap<String, u32>,
+}
+
+/// True if `k` occurs in `hay` as a whole word ("live" does not match "alive").
+fn has_word(hay: &str, k: &str) -> bool {
+    hay.match_indices(k).any(|(i, _)| {
+        let before = hay[..i].chars().next_back();
+        let after = hay[i + k.len()..].chars().next();
+        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+    })
 }
 
 fn norm(s: &str) -> String {
@@ -210,6 +219,48 @@ fn split_names(s: &str, out: &mut Vec<String>) {
     }
 }
 
+/// Words that describe a version of a song, not the song itself.
+fn is_version_word(w: &str) -> bool {
+    let w = w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    w.is_empty()
+        || w == "version"
+        || w == "official"
+        || w == "audio"
+        || VERSION_TAGS.iter().any(|(word, _)| *word == w)
+}
+
+/// Splits "Artist - Song". In "Song - Slowed" the right side is only a version marker,
+/// so there is no artist part.
+fn split_title(title: &str) -> (Option<&str>, &str) {
+    for sep in [" - ", " – ", " — "] {
+        if let Some((l, r)) = title.split_once(sep) {
+            let only_version = r.split(|c: char| c.is_whitespace() || c == '+').all(is_version_word);
+            let numbered = l.trim().chars().all(|c| c.is_ascii_digit()); // "01 - Song"
+            return if only_version {
+                (None, l)
+            } else if numbered {
+                (None, r)
+            } else {
+                (Some(l), r)
+            };
+        }
+    }
+    (None, title)
+}
+
+/// The artist credited in the title when there is one (reposts share it), otherwise the uploader.
+fn primary_artist(t: &Track) -> String {
+    let title = t.title();
+    if let (Some(left), _) = split_title(&title) {
+        let mut names = Vec::new();
+        split_names(left, &mut names);
+        if let Some(first) = names.first() {
+            return norm(first);
+        }
+    }
+    track_artists(t).into_iter().next().unwrap_or_else(|| norm(&t.artist()))
+}
+
 /// All of the track's artists, normalized (for comparison).
 pub fn track_artists(t: &Track) -> Vec<String> {
     track_artist_names(t).iter().map(|a| norm(a)).collect()
@@ -222,11 +273,8 @@ pub fn track_artist_names(t: &Track) -> Vec<String> {
     let title = t.title();
 
     // "Artists - Title"
-    let (left, song) = ["-", "–", "—"]
-        .iter()
-        .find_map(|sep| title.split_once(&format!(" {sep} ")))
-        .unwrap_or(("", title.as_str()));
-    if !left.is_empty() {
+    let (left, song) = split_title(&title);
+    if let Some(left) = left {
         split_names(left, &mut out);
     }
     // (feat. X), [prod. by Y]
@@ -267,26 +315,28 @@ fn rand_f32() -> f32 {
     (x % 1_000_000) as f32 / 1_000_000.0
 }
 
-/// Distinct version tags that must NOT be collapsed by `canonical_key`.
-const VERSION_TAGS: &[&str] = &[
-    "remix",
-    "live",
-    "slowed",
-    "reverb",
-    "sped",
-    "speed",
-    "nightcore",
-    "instrumental",
-    "acoustic",
-    "acústico",
-    "acustico",
-    "cover",
-    "mashup",
-    "edit",
-    "vip",
-    "flip",
-    "extended",
-    "demo",
+/// Version words that must NOT be collapsed by `canonical_key`: (word in title, tag).
+const VERSION_TAGS: &[(&str, &str)] = &[
+    ("remix", "remix"),
+    ("remixed", "remix"),
+    ("live", "live"),
+    ("slowed", "slowed"),
+    ("reverb", "reverb"),
+    ("reverbed", "reverb"),
+    ("sped", "sped"),
+    ("speed", "sped"),
+    ("nightcore", "nightcore"),
+    ("instrumental", "instrumental"),
+    ("acoustic", "acoustic"),
+    ("acústico", "acoustic"),
+    ("acustico", "acoustic"),
+    ("cover", "cover"),
+    ("mashup", "mashup"),
+    ("edit", "edit"),
+    ("vip", "vip"),
+    ("flip", "flip"),
+    ("extended", "extended"),
+    ("demo", "demo"),
 ];
 
 fn clean_title_tokens(t: &Track) -> (String, Vec<String>, Vec<String>) {
@@ -294,17 +344,14 @@ fn clean_title_tokens(t: &Track) -> (String, Vec<String>, Vec<String>) {
     let lower_full = raw_title.to_lowercase();
     let mut tags: Vec<String> = VERSION_TAGS
         .iter()
-        .filter(|tag| lower_full.contains(*tag))
-        .map(|s| s.to_string())
+        .filter(|(word, _)| has_word(&lower_full, word))
+        .map(|(_, tag)| tag.to_string())
         .collect();
     tags.sort();
     tags.dedup();
 
     let stripped = re_parens().replace_all(&raw_title, "");
-    let song = ["-", "–", "—"]
-        .iter()
-        .find_map(|sep| stripped.split_once(&format!(" {sep} ")).map(|(_, r)| r))
-        .unwrap_or(stripped.as_ref());
+    let (_, song) = split_title(&stripped);
     let norm_title: String = song
         .to_lowercase()
         .chars()
@@ -313,59 +360,96 @@ fn clean_title_tokens(t: &Track) -> (String, Vec<String>, Vec<String>) {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    let tokens: Vec<String> = norm_title
-        .split_whitespace()
-        .map(|s| s.to_string())
-        .collect();
+    let tokens: Vec<String> = norm_title.split_whitespace().map(str::to_string).collect();
     (norm_title, tokens, tags)
 }
 
-/// Strict canonical key: same primary artist + exact clean title + matching version markers.
-/// Returns `None` if the title is too short to dedupe safely.
-fn canonical_key(t: &Track) -> Option<String> {
-    let (norm_title, _, tags) = clean_title_tokens(t);
-    if norm_title.chars().count() < 3 {
-        return None;
-    }
-    let primary = track_artists(t)
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| norm(&t.artist()));
-    if primary.is_empty() {
-        return None;
-    }
-    Some(format!("{primary}|{norm_title}|{}", tags.join(",")))
+/// Everything about a track that is expensive to parse, computed once per candidate.
+struct TrackInfo {
+    arts: Vec<String>,
+    primary: String,
+    title: String,
+    tokens: Vec<String>,
+    tags: Vec<String>,
+    genre: String,
+    uploader: Option<u64>,
 }
 
-/// Near-duplicate check between two tracks with the same primary artist & version markers.
-fn is_near_duplicate(a: &Track, b: &Track) -> bool {
-    let pa = track_artists(a)
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| norm(&a.artist()));
-    let pb = track_artists(b)
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| norm(&b.artist()));
-    if pa.is_empty() || pa != pb {
-        return false;
+impl TrackInfo {
+    fn new(t: &Track) -> Self {
+        let mut arts = track_artists(t);
+        if arts.is_empty() {
+            arts.push(norm(&t.artist()));
+        }
+        let (title, tokens, tags) = clean_title_tokens(t);
+        Self {
+            primary: primary_artist(t),
+            arts,
+            title,
+            tokens,
+            tags,
+            genre: t.genre.as_deref().unwrap_or("").trim().to_lowercase(),
+            uploader: t.user.as_ref().and_then(|u| u.id),
+        }
     }
-    let (ta, toka, tagsa) = clean_title_tokens(a);
-    let (tb, tokb, tagsb) = clean_title_tokens(b);
-    if ta.chars().count() < 3 || tb.chars().count() < 3 || tagsa != tagsb {
-        return false;
+
+    /// Strict canonical key: primary artist + exact clean title + version markers.
+    /// `None` if the title is too short to dedupe safely.
+    fn canonical_key(&self) -> Option<String> {
+        if self.title.chars().count() < 3 || self.primary.is_empty() {
+            return None;
+        }
+        Some(format!("{}|{}|{}", self.primary, self.title, self.tags.join(",")))
     }
-    if ta == tb {
-        return true;
+
+    fn is_near_duplicate(&self, o: &TrackInfo) -> bool {
+        if self.primary.is_empty() || self.primary != o.primary {
+            return false;
+        }
+        if self.title.chars().count() < 3 || o.title.chars().count() < 3 || self.tags != o.tags {
+            return false;
+        }
+        if self.title == o.title {
+            return true;
+        }
+        if self.tokens.len().abs_diff(o.tokens.len()) > 2 {
+            return false;
+        }
+        let a: HashSet<&str> = self.tokens.iter().map(String::as_str).collect();
+        let b: HashSet<&str> = o.tokens.iter().map(String::as_str).collect();
+        let inter = a.intersection(&b).count() as f32;
+        let union = a.union(&b).count() as f32;
+        union > 0.0 && (inter / union) >= 0.85
     }
-    if toka.len().abs_diff(tokb.len()) > 2 {
-        return false;
+
+    fn embedding(&self) -> HashMap<String, f32> {
+        let mut vec: HashMap<String, f32> = HashMap::new();
+        for a in &self.arts {
+            *vec.entry(format!("a:{a}")).or_default() += 2.0;
+        }
+        if !self.genre.is_empty() {
+            *vec.entry(format!("g:{}", self.genre)).or_default() += 1.6;
+        }
+        for tok in &self.tokens {
+            if tok.chars().count() >= 3 {
+                *vec.entry(format!("t:{tok}")).or_default() += 0.6;
+            }
+        }
+        for tag in &self.tags {
+            *vec.entry(format!("v:{tag}")).or_default() += 1.2;
+        }
+        normalize(&mut vec);
+        vec
     }
-    let sa: HashSet<&str> = toka.iter().map(|s| s.as_str()).collect();
-    let sb: HashSet<&str> = tokb.iter().map(|s| s.as_str()).collect();
-    let inter = sa.intersection(&sb).count() as f32;
-    let union = sa.union(&sb).count() as f32;
-    union > 0.0 && (inter / union) >= 0.85
+}
+
+fn normalize(m: &mut HashMap<String, f32>) {
+    let n: f32 = m.values().map(|v| v * v).sum::<f32>().sqrt();
+    if n > 0.0 {
+        for v in m.values_mut() {
+            *v /= n;
+        }
+    }
 }
 
 /// Duration sanity bounds (ms): filter out tiny teasers/skits and huge DJ mixes in normal waves.
@@ -394,33 +478,7 @@ fn engagement_bonus(t: &Track, mode: WaveMode) -> f32 {
 // =====================================================================
 
 fn track_embedding(t: &Track) -> HashMap<String, f32> {
-    let mut vec: HashMap<String, f32> = HashMap::new();
-    for a in track_artists(t) {
-        *vec.entry(format!("a:{a}")).or_default() += 2.0;
-    }
-    if let Some(g) = t.genre.as_deref() {
-        let g = g.trim().to_lowercase();
-        if !g.is_empty() {
-            *vec.entry(format!("g:{g}")).or_default() += 1.6;
-        }
-    }
-    let (_, tokens, tags) = clean_title_tokens(t);
-    for tok in tokens {
-        if tok.chars().count() >= 3 {
-            *vec.entry(format!("t:{tok}")).or_default() += 0.6;
-        }
-    }
-    for tag in tags {
-        *vec.entry(format!("v:{tag}")).or_default() += 1.2;
-    }
-    // L2 normalize
-    let norm2: f32 = vec.values().map(|v| v * v).sum::<f32>().sqrt();
-    if norm2 > 0.0 {
-        for v in vec.values_mut() {
-            *v /= norm2;
-        }
-    }
-    vec
+    TrackInfo::new(t).embedding()
 }
 
 fn cosine_sim(a: &HashMap<String, f32>, b: &HashMap<String, f32>) -> f32 {
@@ -436,11 +494,11 @@ fn cosine_sim(a: &HashMap<String, f32>, b: &HashMap<String, f32>) -> f32 {
 }
 
 /// Multi-timescale taste embedding: blends short-term (recent plays) & long-term (likes/playlists).
-fn build_taste_embedding(lib: &Library, kind: WaveKind) -> HashMap<String, f32> {
+fn build_taste_embedding(lib: &Library, history: &[&Track], kind: WaveKind) -> HashMap<String, f32> {
     let mut short_acc: HashMap<String, f32> = HashMap::new();
     let mut long_acc: HashMap<String, f32> = HashMap::new();
 
-    for (i, t) in lib.history.iter().take(20).enumerate() {
+    for (i, t) in history.iter().take(20).enumerate() {
         let w = 1.0 - (i as f32 / 25.0).min(0.75);
         for (k, v) in track_embedding(t) {
             *short_acc.entry(k).or_default() += v * w;
@@ -459,7 +517,7 @@ fn build_taste_embedding(lib: &Library, kind: WaveKind) -> HashMap<String, f32> 
             }
         }
     }
-    for (i, t) in lib.history.iter().skip(20).take(100).enumerate() {
+    for (i, t) in history.iter().skip(20).take(100).enumerate() {
         let w = 0.7 * (1.0 - (i as f32 / 150.0)).max(0.2);
         for (k, v) in track_embedding(t) {
             *long_acc.entry(k).or_default() += v * w;
@@ -471,14 +529,6 @@ fn build_taste_embedding(lib: &Library, kind: WaveKind) -> HashMap<String, f32> 
         WaveKind::Day => (0.65f32, 0.35f32),
         WaveKind::Taste => (0.25, 0.75),
         WaveKind::Radio => (0.50, 0.50),
-    };
-    let normalize = |m: &mut HashMap<String, f32>| {
-        let n: f32 = m.values().map(|v| v * v).sum::<f32>().sqrt();
-        if n > 0.0 {
-            for v in m.values_mut() {
-                *v /= n;
-            }
-        }
     };
     normalize(&mut short_acc);
     normalize(&mut long_acc);
@@ -503,12 +553,12 @@ fn build_taste_embedding(lib: &Library, kind: WaveKind) -> HashMap<String, f32> 
 }
 
 /// Lightweight Item2Vec-style artist co-occurrence (PPMI-inspired) from playlists & session history windows.
-fn build_artist_cooc(lib: &Library) -> HashMap<String, f32> {
+fn build_artist_cooc(lib: &Library, history: &[&Track]) -> HashMap<String, f32> {
     let mut freq: HashMap<String, f32> = HashMap::new();
     let mut total = 0.0f32;
-    let seed_set: HashSet<String> = lib
-        .history
+    let seed_set: HashSet<String> = history
         .iter()
+        .copied()
         .take(15)
         .chain(lib.likes.iter().take(30))
         .flat_map(track_artists)
@@ -528,8 +578,8 @@ fn build_artist_cooc(lib: &Library) -> HashMap<String, f32> {
         }
     }
     // Sliding history windows (size 4)
-    for win in lib.history.windows(4).take(120) {
-        let arts: HashSet<String> = win.iter().flat_map(track_artists).collect();
+    for win in history.windows(4).take(120) {
+        let arts: HashSet<String> = win.iter().copied().flat_map(track_artists).collect();
         if arts.iter().any(|a| seed_set.contains(a)) {
             for a in arts {
                 if !seed_set.contains(&a) {
@@ -625,15 +675,15 @@ pub fn record_waveform(track_id: u64, samples: &[f32]) {
         return;
     }
     let stats = analyze_waveform(samples);
-    let mut model = WaveModel::load();
-    if model.track_energy.len() > 1000 {
-        // Keep bounded size on disk
-        if let Some(k) = model.track_energy.keys().next().copied() {
-            model.track_energy.remove(&k);
+    update_model(|model| {
+        if model.track_energy.len() >= 1000 && !model.track_energy.contains_key(&track_id) {
+            // Keep bounded size on disk
+            if let Some(k) = model.track_energy.keys().next().copied() {
+                model.track_energy.remove(&k);
+            }
         }
-    }
-    model.track_energy.insert(track_id, stats);
-    model.save();
+        model.track_energy.insert(track_id, stats);
+    });
 }
 
 /// Record explicit manual click (stronger intent than autoplay).
@@ -676,7 +726,7 @@ fn genre_skip_thresholds(genre: Option<&str>) -> (f64, f64) {
 /// Detect low-quality SoundCloud uploads (crowd recordings, snippets, leaks, full albums).
 fn is_junk_upload(t: &Track) -> bool {
     const JUNK: &[&str] = &[
-        "live at ",
+        "live at",
         "snippet",
         "leak",
         "leaked",
@@ -692,7 +742,7 @@ fn is_junk_upload(t: &Track) -> bool {
         "bootleg rip",
     ];
     let lower = t.title().to_lowercase();
-    JUNK.iter().any(|p| lower.contains(p))
+    JUNK.iter().any(|p| has_word(&lower, p))
 }
 
 fn current_time_slot() -> &'static str {
@@ -724,6 +774,17 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+type Features = [f32; N_FEATURES];
+
+#[derive(Clone, Copy)]
+struct Playing {
+    id: u64,
+    feats: Features,
+    src: u8,
+    variant: char,
+    liked: bool,
+}
+
 /// In-memory session state for live skip-streak reaction & stale-queue detection.
 #[derive(Default)]
 struct SessionState {
@@ -733,7 +794,8 @@ struct SessionState {
     last_track: Option<Track>,
     manual_anchor: Option<Track>,
     last_active_unix: u64,
-    last_features: Option<(u64, [f32; 8], u8, char)>,
+    /// Wave tracks that started playing and still wait for their outcome.
+    playing: VecDeque<Playing>,
 }
 
 fn session_state() -> &'static Mutex<SessionState> {
@@ -749,6 +811,22 @@ pub fn reset_skip_streak() {
         s.avoid_artists.clear();
         s.last_active_unix = now_unix();
     }
+}
+
+/// Restart the streak count after a pivot, keeping the avoid lists for the next `generate`.
+pub fn acknowledge_skip_pivot() {
+    if let Ok(mut s) = session_state().lock() {
+        s.skip_streak = 0;
+    }
+}
+
+/// History without the tracks that were skipped early and never liked: a skip is not taste.
+fn taste_history<'a>(lib: &'a Library, skipped: &HashMap<u64, u8>) -> Vec<&'a Track> {
+    let liked: HashSet<u64> = lib.likes.iter().map(|t| t.id).collect();
+    lib.history
+        .iter()
+        .filter(|t| !skipped.contains_key(&t.id) || liked.contains(&t.id))
+        .collect()
 }
 
 /// True if the user skipped 2+ tracks in a row and the queue should adapt immediately.
@@ -768,24 +846,15 @@ pub fn is_session_stale() -> bool {
         .unwrap_or(false)
 }
 
-/// Graduated skip/listen feedback curve:
-/// - `< 8s`: strong rejection (-1.0 target, 3-day track cooldown)
-/// - `8..25s`: light rejection (-0.4 target, 2-day cooldown after 2nd skip)
-/// - `25%..60%`: neutral (0.0)
-/// - `>= 80%` or full finish: strong positive (+0.8)
-pub fn classify_listen(pos_sec: f64, dur_sec: f64, finished: bool) -> (f32, f32, bool, bool) {
-    // Returns (model_target, artist_delta, is_early_skip, is_strong_skip)
+/// Single source of truth for the skip curve: (model_target, artist_delta, is_early_skip, is_strong_skip).
+fn classify(pos_sec: f64, dur_sec: f64, finished: bool, strong: f64, light: f64) -> (f32, f32, bool, bool) {
     if finished {
         return (0.8, 0.45, false, false);
     }
-    let frac = if dur_sec > 1.0 {
-        (pos_sec / dur_sec).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    if pos_sec < 8.0 {
+    let frac = listen_fraction(pos_sec, dur_sec);
+    if pos_sec < strong && frac < 0.8 {
         (-1.0, -0.25, true, true)
-    } else if pos_sec < 25.0 && frac < 0.25 {
+    } else if pos_sec < light && frac < 0.25 {
         (-0.4, -0.12, true, false)
     } else if frac >= 0.80 {
         (0.75, 0.40, false, false)
@@ -794,28 +863,87 @@ pub fn classify_listen(pos_sec: f64, dur_sec: f64, finished: bool) -> (f32, f32,
     }
 }
 
-/// Record a track skip or partial listen from `app.rs` (returns artist delta to apply in `Library`).
-pub fn record_skip_or_listen(t: &Track, pos_sec: f64, dur_sec: f64, liked_artist_count: u32) -> f32 {
-    let (strong_thr, light_thr) = genre_skip_thresholds(t.genre.as_deref());
-    let frac = if dur_sec > 1.0 {
+fn listen_fraction(pos_sec: f64, dur_sec: f64) -> f64 {
+    if dur_sec > 1.0 {
         (pos_sec / dur_sec).clamp(0.0, 1.0)
     } else {
         0.0
-    };
-    let (target, raw_artist_delta, is_early_skip, is_strong_skip): (f32, f32, bool, bool) = if pos_sec < strong_thr {
-        (-1.0, -0.25, true, true)
-    } else if pos_sec < light_thr && frac < 0.25 {
-        (-0.4, -0.12, true, false)
-    } else if frac >= 0.80 {
-        (0.75, 0.40, false, false)
+    }
+}
+
+/// What the ranking model learns from: 0.0 = rejected, 1.0 = loved.
+fn learning_target(pos_sec: f64, dur_sec: f64, finished: bool, strong: f64, light: f64) -> f32 {
+    let (_, _, early, very_early) = classify(pos_sec, dur_sec, finished, strong, light);
+    let frac = listen_fraction(pos_sec, dur_sec) as f32;
+    if finished || frac >= 0.8 {
+        0.95
+    } else if very_early {
+        0.0
+    } else if early {
+        0.15
     } else {
-        (0.0, 0.0, false, false)
-    };
-    // Protect artists the user genuinely likes from getting burned by one skipped track
-    let artist_delta = if raw_artist_delta < 0.0 && liked_artist_count >= 2 {
-        raw_artist_delta * 0.35
+        frac.max(0.2)
+    }
+}
+
+/// Graduated skip/listen feedback curve with the default (non-electronic) thresholds.
+pub fn classify_listen(pos_sec: f64, dur_sec: f64, finished: bool) -> (f32, f32, bool, bool) {
+    classify(pos_sec, dur_sec, finished, 8.0, 25.0)
+}
+
+/// Negative feedback weighs less on artists the user has liked at least twice.
+fn loved_damping(liked_count: u32) -> f32 {
+    if liked_count >= 2 {
+        0.35
     } else {
-        raw_artist_delta
+        1.0
+    }
+}
+
+fn add_slot_genre(model: &mut WaveModel, t: &Track, delta: f32) {
+    let g = t.genre.as_deref().unwrap_or("").trim().to_lowercase();
+    if g.is_empty() || delta == 0.0 {
+        return;
+    }
+    let v = model
+        .slot_genres
+        .entry(current_time_slot().to_string())
+        .or_default()
+        .entry(g)
+        .or_insert(0.0);
+    *v = (*v + delta).clamp(-2.0, 2.0);
+}
+
+fn add_transition(model: &mut WaveModel, from: &Track, to: &Track, delta: f32) {
+    if from.id == to.id {
+        return;
+    }
+    let v = model
+        .transitions
+        .entry(transition_key(from))
+        .or_default()
+        .entry(transition_key(to))
+        .or_insert(0.0);
+    *v = (*v + delta).min(3.0);
+}
+
+/// Takes the pending features of a Wave track. `None` for anything played outside the Wave,
+/// which therefore never trains the model.
+fn take_playing(track_id: u64) -> Option<Playing> {
+    let mut s = session_state().lock().ok()?;
+    let i = s.playing.iter().position(|p| p.id == track_id)?;
+    s.playing.remove(i)
+}
+
+/// Record a track skip or partial listen from `app.rs` (returns artist delta to apply in `Library`).
+pub fn record_skip_or_listen(t: &Track, pos_sec: f64, dur_sec: f64, liked_artist_count: u32) -> f32 {
+    let (strong_thr, light_thr) = genre_skip_thresholds(t.genre.as_deref());
+    let (target, raw_delta, is_early_skip, is_strong_skip) =
+        classify(pos_sec, dur_sec, false, strong_thr, light_thr);
+    let artist_delta = if raw_delta < 0.0 {
+        raw_delta * loved_damping(liked_artist_count)
+    } else {
+        raw_delta
     };
 
     let now = now_unix();
@@ -834,7 +962,10 @@ pub fn record_skip_or_listen(t: &Track, pos_sec: f64, dur_sec: f64, liked_artist
             for a in track_artists(t) {
                 s.avoid_artists.insert(a);
             }
-        } else if pos_sec >= 25.0 || (dur_sec > 1.0 && pos_sec / dur_sec >= 0.5) {
+            if s.manual_anchor.as_ref().is_some_and(|a| a.id == t.id) {
+                s.manual_anchor = None;
+            }
+        } else if pos_sec >= 25.0 || listen_fraction(pos_sec, dur_sec) >= 0.5 {
             s.skip_streak = 0;
             s.avoid_genres.clear();
             s.avoid_artists.clear();
@@ -842,47 +973,37 @@ pub fn record_skip_or_listen(t: &Track, pos_sec: f64, dur_sec: f64, liked_artist
         }
         prev
     };
+    let playing = take_playing(t.id);
 
-    let mut model = WaveModel::load();
-    if is_early_skip {
-        let count = model.track_skip_counts.entry(t.id).or_insert(0);
-        *count = count.saturating_add(1);
-        let days = if is_strong_skip || *count >= 2 {
-            (*count as u64).min(4) * 3 // 3..12 days cooldown
-        } else {
-            1 // light 1-day cooldown
-        };
-        model.track_cooldowns.insert(t.id, now + days * 86_400);
-    }
-
-    // Time-of-day genre preference
-    if let Some(g) = t.genre.as_deref() {
-        let g = g.trim().to_lowercase();
-        if !g.is_empty() && target.abs() > 0.01 {
-            let slot_map = model
-                .slot_genres
-                .entry(current_time_slot().to_string())
-                .or_default();
-            let v = slot_map.entry(g).or_insert(0.0);
-            *v = (*v + target * 0.2).clamp(-2.0, 2.0);
+    update_model(|model| {
+        if is_early_skip {
+            let count = model.track_skip_counts.entry(t.id).or_insert(0);
+            *count = count.saturating_add(1);
+            let days = if is_strong_skip || *count >= 2 {
+                (*count as u64).min(4) * 3 // 3..12 days cooldown
+            } else {
+                1 // light 1-day cooldown
+            };
+            model.track_cooldowns.insert(t.id, now + days * 86_400);
         }
-    }
-
-    // Transition pair (A -> B) learned when B wasn't early-skipped
-    if let Some(prev) = prev_track {
-        if prev.id != t.id && !is_early_skip && target >= 0.0 {
-            let k_from = transition_key(&prev);
-            let k_to = transition_key(t);
-            let m = model.transitions.entry(k_from).or_default();
-            let v = m.entry(k_to).or_insert(0.0);
-            *v = (*v + 0.25).min(3.0);
+        if target > 0.0 {
+            model.track_skip_counts.remove(&t.id);
         }
-    }
-
-    // Feed online SGD + A/B telemetry
-    let (feats, src, variant) = take_or_default_features(t.id, model.batch_count);
-    model.record_outcome(&feats, src, variant, false, is_early_skip, pos_sec);
-    model.save();
+        add_slot_genre(model, t, target * 0.2);
+        if let Some(prev) = &prev_track {
+            if !is_early_skip && target >= 0.0 {
+                add_transition(model, prev, t, 0.25);
+            }
+        }
+        if let Some(p) = playing {
+            let y = if p.liked {
+                1.0
+            } else {
+                learning_target(pos_sec, dur_sec, false, strong_thr, light_thr)
+            };
+            model.record_outcome(&p, y, is_early_skip, pos_sec);
+        }
+    });
     artist_delta
 }
 
@@ -895,111 +1016,73 @@ pub fn record_finish(t: &Track, is_repeat: bool) -> f32 {
         s.skip_streak = 0;
         s.avoid_genres.clear();
         s.avoid_artists.clear();
-        let prev = s.last_track.clone();
-        s.last_track = Some(t.clone());
-        prev
+        s.last_track.replace(t.clone())
     };
-    let mut model = WaveModel::load();
-    if is_repeat {
-        *model.track_replays.entry(t.id).or_insert(0) += 1;
-    }
-    if let Some(g) = t.genre.as_deref() {
-        let g = g.trim().to_lowercase();
-        if !g.is_empty() {
-            let slot_map = model
-                .slot_genres
-                .entry(current_time_slot().to_string())
-                .or_default();
-            let v = slot_map.entry(g).or_insert(0.0);
-            *v = (*v + if is_repeat { 0.35 } else { 0.2 }).clamp(-2.0, 2.0);
-        }
-    }
-    if let Some(prev) = prev_track {
-        if prev.id != t.id {
-            let k_from = transition_key(&prev);
-            let k_to = transition_key(t);
-            let m = model.transitions.entry(k_from).or_default();
-            let v = m.entry(k_to).or_insert(0.0);
-            *v = (*v + 0.4).min(3.0);
-        }
-    }
+    let playing = take_playing(t.id);
     let dur = (t.full_duration.unwrap_or(t.duration) as f64) / 1000.0;
-    let (feats, src, variant) = take_or_default_features(t.id, model.batch_count);
-    model.record_outcome(&feats, src, variant, is_repeat, false, dur.max(60.0));
-    model.save();
+    update_model(|model| {
+        model.track_skip_counts.remove(&t.id);
+        if is_repeat {
+            *model.track_replays.entry(t.id).or_insert(0) += 1;
+        }
+        add_slot_genre(model, t, if is_repeat { 0.35 } else { 0.2 });
+        if let Some(prev) = &prev_track {
+            add_transition(model, prev, t, 0.4);
+        }
+        if let Some(p) = playing {
+            let y = if p.liked || is_repeat { 1.0 } else { 0.95 };
+            model.record_outcome(&p, y, false, dur);
+        }
+    });
     if is_repeat { 0.6 } else { 0.45 }
 }
 
 /// Record a backward seek / replay ("vício" signal).
 pub fn record_replay(t: &Track) -> f32 {
-    let now = now_unix();
-    if let Ok(mut s) = session_state().lock() {
-        s.last_active_unix = now;
-        s.skip_streak = 0;
-        s.avoid_genres.clear();
-        s.avoid_artists.clear();
-    }
-    let mut model = WaveModel::load();
-    *model.track_replays.entry(t.id).or_insert(0) += 1;
-    model.track_cooldowns.remove(&t.id);
-    model.track_skip_counts.remove(&t.id);
-    model.save();
+    reset_skip_streak();
+    update_model(|model| {
+        *model.track_replays.entry(t.id).or_insert(0) += 1;
+        model.track_cooldowns.remove(&t.id);
+        model.track_skip_counts.remove(&t.id);
+    });
     0.5
 }
 
-/// Record an explicit Like.
+/// Record an explicit Like. The ranking model learns it once, when the playback ends.
 pub fn record_like(t: &Track) {
-    let now = now_unix();
+    reset_skip_streak();
     if let Ok(mut s) = session_state().lock() {
-        s.last_active_unix = now;
-        s.skip_streak = 0;
-        s.avoid_genres.clear();
-        s.avoid_artists.clear();
-    }
-    let mut model = WaveModel::load();
-    model.track_cooldowns.remove(&t.id);
-    model.track_skip_counts.remove(&t.id);
-    if let Some(g) = t.genre.as_deref() {
-        let g = g.trim().to_lowercase();
-        if !g.is_empty() {
-            let slot_map = model
-                .slot_genres
-                .entry(current_time_slot().to_string())
-                .or_default();
-            let v = slot_map.entry(g).or_insert(0.0);
-            *v = (*v + 0.35).clamp(-2.0, 2.0);
+        if let Some(p) = s.playing.iter_mut().find(|p| p.id == t.id) {
+            p.liked = true;
         }
     }
-    let (feats, src, variant) = take_or_default_features(t.id, model.batch_count);
-    model.record_outcome(&feats, src, variant, true, false, 90.0);
-    model.save();
-}
-
-fn take_or_default_features(track_id: u64, batch_count: u64) -> ([f32; 8], u8, char) {
-    if let Ok(mut s) = session_state().lock() {
-        if let Some((id, feats, src, var)) = s.last_features {
-            if id == track_id {
-                s.last_features = None;
-                return (feats, src, var);
-            }
-        }
-    }
-    let var = if batch_count % 2 == 1 { 'B' } else { 'A' };
-    ([0.5, 0.0, 0.2, 0.2, 0.0, 0.3, 0.2, 0.0], 0, var)
+    update_model(|model| {
+        model.track_cooldowns.remove(&t.id);
+        model.track_skip_counts.remove(&t.id);
+        add_slot_genre(model, t, 0.35);
+    });
 }
 
 /// Remember features of the currently playing Wave track for online SGD attribution.
 pub fn mark_playing_track(track_id: u64) {
+    let cached = cached_track_features()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&track_id).copied());
     if let Ok(mut s) = session_state().lock() {
         s.last_active_unix = now_unix();
-        if let Some(f) = cached_track_features().lock().ok().and_then(|m| m.get(&track_id).copied()) {
-            s.last_features = Some((track_id, f.0, f.1, f.2));
+        if let Some((feats, src, variant)) = cached {
+            s.playing.retain(|p| p.id != track_id);
+            s.playing.push_back(Playing { id: track_id, feats, src, variant, liked: false });
+            while s.playing.len() > 4 {
+                s.playing.pop_front();
+            }
         }
     }
 }
 
-fn cached_track_features() -> &'static Mutex<HashMap<u64, ([f32; 8], u8, char)>> {
-    static F: OnceLock<Mutex<HashMap<u64, ([f32; 8], u8, char)>>> = OnceLock::new();
+fn cached_track_features() -> &'static Mutex<HashMap<u64, (Features, u8, char)>> {
+    static F: OnceLock<Mutex<HashMap<u64, (Features, u8, char)>>> = OnceLock::new();
     F.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -1041,12 +1124,13 @@ impl AbStats {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WaveModel {
-    /// Learned weights for:
-    /// [0]=src_base, [1]=consensus, [2]=affinity, [3]=engagement,
-    /// [4]=has_feat, [5]=embedding_sim, [6]=novelty, [7]=mood_match
-    pub weights: [f32; 8],
-    /// UCB1 bandit stats per source (0=related, 1=feat, 2=uploader, 3=search)
-    pub src_pulls: [u32; 4],
+    /// File format; older files get their learned weights and stats reset.
+    #[serde(default)]
+    pub version: u32,
+    /// Logistic regression weights, in the order of the `F_*` constants.
+    pub weights: Vec<f32>,
+    /// UCB1 bandit stats per source (0=related, 1=feat, 2=uploader, 3=search), with time decay
+    pub src_pulls: [f32; 4],
     pub src_rewards: [f32; 4],
     /// A/B experiment stats ('A' = baseline fixed, 'B' = learned+MMR)
     pub ab_a: AbStats,
@@ -1069,13 +1153,61 @@ pub struct WaveModel {
     /// Cached waveform acoustic stats (RMS energy, intro length, dynamic range)
     #[serde(default)]
     pub track_energy: HashMap<u64, WaveformStats>,
+    #[serde(default)]
+    pub last_decay_unix: u64,
+}
+
+// Feature indexes of the ranking model
+const F_BIAS: usize = 0;
+const F_SRC: usize = 1;
+const F_CONSENSUS: usize = 2;
+const F_AFFINITY: usize = 3;
+const F_ENGAGE: usize = 4;
+const F_HAS_FEAT: usize = 5;
+const F_EMBED: usize = 6;
+const F_NOVELTY: usize = 7;
+const F_MOOD: usize = 8;
+const F_COOC: usize = 9;
+const F_PLAYLIST: usize = 10;
+const F_TRANSITION: usize = 11;
+const F_SLOT: usize = 12;
+const F_REPLAY: usize = 13;
+const F_ENERGY: usize = 14;
+const F_DEAD_INTRO: usize = 15;
+const N_FEATURES: usize = 16;
+
+/// Starting weights, in `F_*` order. Learning is softly pulled back towards them.
+const PRIOR_WEIGHTS: Features = [
+    -2.0, 1.0, 1.05, 0.7, 1.0, 0.4, 0.85, 0.35, 1.4, 0.45, 0.35, 0.45, 0.35, 0.6, 0.45, -0.3,
+];
+const MODEL_VERSION: u32 = 2;
+const HALF_LIFE_DAYS: f32 = 30.0;
+
+fn dot(w: &[f32], f: &Features) -> f32 {
+    w.iter().zip(f.iter()).map(|(a, b)| a * b).sum()
+}
+
+fn model_lock() -> &'static Mutex<()> {
+    static L: Mutex<()> = Mutex::new(());
+    &L
+}
+
+/// Load, change and save the model as one step, so concurrent events don't overwrite each other.
+fn update_model<R>(f: impl FnOnce(&mut WaveModel) -> R) -> R {
+    let _guard = model_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut model = WaveModel::load();
+    model.decay(now_unix());
+    let out = f(&mut model);
+    model.save();
+    out
 }
 
 impl Default for WaveModel {
     fn default() -> Self {
         Self {
-            weights: [1.0, 0.35, 0.7, 1.0, 0.4, 0.85, 0.35, 1.4],
-            src_pulls: [1, 1, 1, 1],
+            version: MODEL_VERSION,
+            weights: PRIOR_WEIGHTS.to_vec(),
+            src_pulls: [1.0; 4],
             src_rewards: [0.6, 0.5, 0.45, 0.35],
             ab_a: AbStats::default(),
             ab_b: AbStats::default(),
@@ -1086,80 +1218,122 @@ impl Default for WaveModel {
             slot_genres: HashMap::new(),
             transitions: HashMap::new(),
             track_energy: HashMap::new(),
+            last_decay_unix: 0,
         }
     }
 }
 
 impl WaveModel {
     fn path() -> PathBuf {
-        dirs::config_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("scloud")
-            .join("wave_model.json")
+        #[cfg(test)]
+        let base = std::env::temp_dir().join(format!("wave-test-{}", std::process::id()));
+        #[cfg(not(test))]
+        let base = dirs::config_dir().unwrap_or_else(std::env::temp_dir);
+        base.join("scloud").join("wave_model.json")
     }
 
     pub fn load() -> Self {
-        std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        let path = Self::path();
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        match serde_json::from_str::<Self>(&text) {
+            Ok(mut m) => {
+                m.migrate();
+                m
+            }
+            Err(e) => {
+                // Keep the broken file for inspection instead of silently overwriting it
+                eprintln!("wave model unreadable: {e}");
+                let _ = std::fs::rename(&path, path.with_extension("json.corrupt"));
+                Self::default()
+            }
+        }
     }
 
+    /// Files from before version 2 learned from wrong signals: reset what was learned,
+    /// keep cooldowns, replays, transitions, genres and waveforms.
+    fn migrate(&mut self) {
+        if self.version == MODEL_VERSION && self.weights.len() == N_FEATURES {
+            return;
+        }
+        let fresh = Self::default();
+        self.version = fresh.version;
+        self.weights = fresh.weights;
+        self.src_pulls = fresh.src_pulls;
+        self.src_rewards = fresh.src_rewards;
+        self.ab_a = AbStats::default();
+        self.ab_b = AbStats::default();
+    }
+
+    /// Writes a temporary file and renames it over the old one.
     pub fn save(&self) {
         let path = Self::path();
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, json);
+        let Ok(json) = serde_json::to_string(self) else {
+            return;
+        };
+        let tmp = path.with_extension("json.tmp");
+        let res = std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, &path));
+        if let Err(e) = res {
+            eprintln!("wave model not saved: {e}");
         }
     }
 
-    /// Online pairwise SGD update: `reward` in `[-1.0, +1.0]`.
-    /// Only applies negative gradient on actual skips; full listens use `0.85` so weights don't decay on 0-skip sessions.
-    pub fn record_outcome(
-        &mut self,
-        features: &[f32; 8],
-        src: u8,
-        variant: char,
-        liked: bool,
-        skipped: bool,
-        listen_sec: f64,
-    ) {
-        let target = if liked {
-            1.0f32
-        } else if skipped {
-            -0.85
-        } else if listen_sec >= 25.0 {
-            0.85
-        } else {
-            0.0
-        };
-        let pred: f32 = self
-            .weights
-            .iter()
-            .zip(features.iter())
-            .map(|(w, f)| w * f)
-            .sum();
-        // Scale pred before tanh so typical linear sums (~2..4) don't immediately saturate
-        let err = (target - (pred * 0.35).tanh()).clamp(-1.5, 1.5);
-        let lr = 0.03f32;
-        if target.abs() > 0.01 {
-            for (w, f) in self.weights.iter_mut().zip(features.iter()) {
-                *w = (*w + lr * err * f).clamp(-2.5, 3.5);
-            }
+    /// Exponential forgetting (half-life of 30 days), applied at most once a day.
+    fn decay(&mut self, now: u64) {
+        if self.last_decay_unix == 0 {
+            self.last_decay_unix = now;
+            return;
         }
-        let s = (src as usize).min(3);
-        self.src_pulls[s] = self.src_pulls[s].saturating_add(1);
-        self.src_rewards[s] += (target + 1.0) * 0.5; // map to [0, 1]
+        let days = now.saturating_sub(self.last_decay_unix) / 86_400;
+        if days == 0 {
+            return;
+        }
+        self.last_decay_unix += days * 86_400;
+        let k = 0.5f32.powf(days as f32 / HALF_LIFE_DAYS);
+        for s in 0..4 {
+            let mean = self.src_rewards[s] / self.src_pulls[s].max(1.0);
+            self.src_pulls[s] = (self.src_pulls[s] * k).max(1.0);
+            self.src_rewards[s] = mean * self.src_pulls[s];
+        }
+        for map in self.transitions.values_mut().chain(self.slot_genres.values_mut()) {
+            for v in map.values_mut() {
+                *v *= k;
+            }
+            map.retain(|_, v| v.abs() > 0.02);
+        }
+        self.transitions.retain(|_, m| !m.is_empty());
+        self.track_cooldowns.retain(|_, until| *until > now);
+        // Skip counts only matter while recent
+        let cooling: HashSet<u64> = self.track_cooldowns.keys().copied().collect();
+        if self.track_skip_counts.len() > 2000 {
+            self.track_skip_counts.retain(|id, _| cooling.contains(id));
+        }
+    }
 
-        let ab = if variant == 'A' {
+    /// One online logistic regression step for a finished Wave playback. `target` is in 0..=1.
+    fn record_outcome(&mut self, p: &Playing, target: f32, skipped: bool, listen_sec: f64) {
+        const LR: f32 = 0.05;
+        const PULL: f32 = 0.002;
+        let pred = 1.0 / (1.0 + (-dot(&self.weights, &p.feats)).exp());
+        let err = target - pred;
+        for (i, (w, f)) in self.weights.iter_mut().zip(p.feats.iter()).enumerate() {
+            *w = (*w + LR * err * f + PULL * (PRIOR_WEIGHTS[i] - *w)).clamp(-4.0, 4.0);
+        }
+        let s = (p.src as usize).min(3);
+        self.src_pulls[s] += 1.0;
+        self.src_rewards[s] += target.clamp(0.0, 1.0);
+
+        let ab = if p.variant == 'A' {
             &mut self.ab_a
         } else {
             &mut self.ab_b
         };
         ab.plays += 1;
-        if liked {
+        if p.liked {
             ab.likes += 1;
         }
         if skipped {
@@ -1171,15 +1345,15 @@ impl WaveModel {
     /// UCB1 exploration bonus for a candidate source, calibrated by WaveMode temperature.
     fn ucb_bonus_for_mode(&self, src: u8, mode: WaveMode) -> f32 {
         let s = (src as usize).min(3);
-        let total: u32 = self.src_pulls.iter().sum::<u32>().max(1);
-        let pulls = self.src_pulls[s].max(1) as f32;
+        let total: f32 = self.src_pulls.iter().sum::<f32>().max(1.0);
+        let pulls = self.src_pulls[s].max(1.0);
         let mean = self.src_rewards[s] / pulls;
         let c = match mode {
             WaveMode::Discover => 0.42,
             WaveMode::Favorite => 0.12,
             _ => 0.25,
         };
-        let explore = c * ((total as f32 + 1.0).ln() / pulls).sqrt();
+        let explore = c * ((total + 1.0).ln() / pulls).sqrt();
         (mean * 0.35 + explore).clamp(0.0, 0.85)
     }
 
@@ -1248,24 +1422,64 @@ where
 }
 
 /// Pairwise similarity penalty (0.0..=1.0) for MMR batch diversification.
-fn mmr_pair_sim(a: &Track, b: &Track) -> f32 {
+fn mmr_pair_sim(a: &TrackInfo, b: &TrackInfo) -> f32 {
     let mut sim = 0.0f32;
-    let arts_a: HashSet<String> = track_artists(a).into_iter().collect();
-    let arts_b: HashSet<String> = track_artists(b).into_iter().collect();
-    if arts_a.intersection(&arts_b).next().is_some() {
+    if a.arts.iter().any(|x| b.arts.contains(x)) {
         sim += 0.65;
     }
-    let ua = a.user.as_ref().and_then(|u| u.id);
-    let ub = b.user.as_ref().and_then(|u| u.id);
-    if ua.is_some() && ua == ub {
+    if a.uploader.is_some() && a.uploader == b.uploader {
         sim += 0.25;
     }
-    let ga = a.genre.as_deref().unwrap_or("").trim().to_lowercase();
-    let gb = b.genre.as_deref().unwrap_or("").trim().to_lowercase();
-    if !ga.is_empty() && ga == gb {
+    if !a.genre.is_empty() && a.genre == b.genre {
         sim += 0.20;
     }
     sim.min(1.0)
+}
+
+struct Candidate {
+    score: f32,
+    track: Track,
+    info: TrackInfo,
+    src: u8,
+    feats: Features,
+}
+
+/// Index of the best MMR candidate that respects the per-artist cap.
+fn pick_mmr(
+    pool: &[Candidate],
+    chosen: &[Candidate],
+    per_artist: &HashMap<String, u8>,
+    cap: u8,
+    discovery_only: bool,
+) -> Option<usize> {
+    const LAMBDA: f32 = 0.72;
+    let mut best: Option<(usize, f32)> = None;
+    for (i, c) in pool.iter().enumerate() {
+        if (discovery_only && c.src == 0) || over_cap(&c.info, per_artist, cap) {
+            continue;
+        }
+        let max_sim = chosen
+            .iter()
+            .map(|s| mmr_pair_sim(&c.info, &s.info))
+            .fold(0.0f32, f32::max);
+        let mmr = LAMBDA * c.score - (1.0 - LAMBDA) * max_sim * 2.2;
+        if best.map_or(true, |(_, b)| mmr > b) {
+            best = Some((i, mmr));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+fn over_cap(info: &TrackInfo, per_artist: &HashMap<String, u8>, cap: u8) -> bool {
+    info.arts
+        .iter()
+        .any(|a| per_artist.get(a).copied().unwrap_or(0) >= cap)
+}
+
+fn count_artists(info: &TrackInfo, per_artist: &mut HashMap<String, u8>) {
+    for a in &info.arts {
+        *per_artist.entry(a.clone()).or_default() += 1;
+    }
 }
 
 /// Pick up to `n` items with probability proportional to their weight.
@@ -1307,7 +1521,8 @@ impl Profile {
             WaveKind::Day | WaveKind::Radio => (1.0, 0.6, 30),
             WaveKind::Taste => (0.5, 1.5, 200),
         };
-        for (i, t) in lib.history.iter().take(hist_n).enumerate() {
+        let history = taste_history(lib, &WaveModel::load().track_skip_counts);
+        for (i, t) in history.iter().take(hist_n).enumerate() {
             // recent plays weigh more
             let w = hist_w * (1.0 - i as f32 / (hist_n as f32 * 1.5));
             for a in track_artists(t) {
@@ -1343,9 +1558,9 @@ impl Profile {
         }
 
         let seeds: Vec<Track> = match kind {
-            WaveKind::Day | WaveKind::Radio => lib
-                .history
+            WaveKind::Day | WaveKind::Radio => history
                 .iter()
+                .copied()
                 .take(60)
                 .chain(lib.likes.iter().take(30))
                 .cloned()
@@ -1354,7 +1569,7 @@ impl Profile {
                 .likes
                 .iter()
                 .take(200)
-                .chain(lib.history.iter().take(60))
+                .chain(history.iter().copied().take(60))
                 .cloned()
                 .collect(),
         };
@@ -1371,7 +1586,7 @@ impl Profile {
                 if let Some(uid) = r.user.as_ref().and_then(|u| u.id) {
                     *uploaders.entry(uid).or_default() += 4.0;
                 }
-                vec![r.clone(); 3] // take related tracks from it several times: different samples
+                vec![r.clone()]
             }
             _ => seeds,
         };
@@ -1399,8 +1614,8 @@ impl Profile {
             .chain(lib.history.iter().take(6))
             .flat_map(track_artists)
             .collect();
-        let taste_vec = build_taste_embedding(lib, kind);
-        let cooc_artists = build_artist_cooc(lib);
+        let taste_vec = build_taste_embedding(lib, &history, kind);
+        let cooc_artists = build_artist_cooc(lib, &history);
         let dominant_script = dominant_library_script(lib);
         let playlist_tracks: HashSet<u64> = lib
             .playlists
@@ -1475,7 +1690,7 @@ pub fn generate(api: &Client, p: &Profile, count: usize) -> Vec<Track> {
         }
         seed_artists.extend(arts);
         seeds.push(t);
-        if seeds.len() >= if radio { 3 } else { 8 } {
+        if seeds.len() >= if radio { 1 } else { 8 } {
             break;
         }
     }
@@ -1504,6 +1719,21 @@ pub fn generate(api: &Client, p: &Profile, count: usize) -> Vec<Track> {
     let mut jobs: VecDeque<Job> = VecDeque::new();
     for t in &seeds {
         jobs.push_back(Job::Related(t.id));
+    }
+    // Radio variety: also expand two of the closest neighbours of the chosen track
+    if radio {
+        if let Some(r) = seeds.first() {
+            let near = cached_fetch(format!("rel:{}", r.id), || api.related(r.id).unwrap_or_default());
+            let items: Vec<(u64, f32)> = near
+                .iter()
+                .take(10)
+                .filter(|t| t.id != r.id && !p.exclude.contains(&t.id))
+                .map(|t| (t.id, 1.0))
+                .collect();
+            for id in weighted_pick(&items, 2) {
+                jobs.push_back(Job::Related(id));
+            }
+        }
     }
     for name in &feat_names {
         jobs.push_back(Job::Feat(name.clone()));
@@ -1561,6 +1791,9 @@ pub fn generate(api: &Client, p: &Profile, count: usize) -> Vec<Track> {
                         3u8,
                     ),
                 };
+                // A source repeating a track is not consensus
+                let mut seen = HashSet::new();
+                let tracks: Vec<Track> = tracks.into_iter().filter(|t| seen.insert(t.id)).collect();
                 if let Ok(mut out) = results.lock() {
                     out.extend(tracks.into_iter().map(|t| (t, src)));
                 }
@@ -1570,10 +1803,11 @@ pub fn generate(api: &Client, p: &Profile, count: usize) -> Vec<Track> {
     let candidates = results.into_inner().unwrap_or_default();
 
     // --- load learned model & select A/B variant ---
-    let mut model = WaveModel::load();
-    model.batch_count = model.batch_count.wrapping_add(1);
+    let model = update_model(|m| {
+        m.batch_count = m.batch_count.wrapping_add(1);
+        m.clone()
+    });
     let use_learned_mmr = (model.batch_count % 2) == 1; // B = learned+MMR, A = baseline fixed
-    let w = model.weights;
 
     // --- aggregate candidates (keep multi-source consensus count!) ---
     let max_aff = p.artists.values().copied().fold(1.0f32, f32::max);
@@ -1613,153 +1847,120 @@ pub fn generate(api: &Client, p: &Profile, count: usize) -> Vec<Track> {
             0.50
         }
     };
-    let mut scored: Vec<(f32, Track, u8)> = Vec::new();
+    let is_mood = matches!(p.mode, WaveMode::Calm | WaveMode::Energetic | WaveMode::NoWords);
+    let next_map = p.last_track_key.as_ref().and_then(|k| model.transitions.get(k));
+    let mut scored: Vec<Candidate> = Vec::new();
     for (_, (t, src, hits)) in agg {
         // Respect active per-track skip cooldowns (auto-expires without burning the artist)
-        if let Some(&until) = model.track_cooldowns.get(&t.id) {
-            if now < until {
-                continue;
-            }
+        if model.track_cooldowns.get(&t.id).is_some_and(|&until| now < until) {
+            continue;
         }
-        let arts = track_artists(&t);
-        if arts
-            .iter()
-            .any(|a| p.artists.get(a).copied().unwrap_or(0.0) < -2.5)
-        {
+        let info = TrackInfo::new(&t);
+        let arts = &info.arts;
+        let taste = |a: &String| p.artists.get(a).copied().unwrap_or(0.0);
+        // 1.0 normally, smaller when the user has liked this artist more than once
+        let damping = loved_damping(
+            arts.iter()
+                .filter_map(|a| p.artist_like_counts.get(a).copied())
+                .max()
+                .unwrap_or(0),
+        );
+        if damping == 1.0 && arts.iter().any(|a| taste(a) < -2.5) {
             continue; // you keep skipping this artist
         }
-        let max_a = arts
-            .iter()
-            .map(|a| p.artists.get(a).copied().unwrap_or(0.0))
-            .fold(0.0f32, f32::max);
-        let min_a = arts
-            .iter()
-            .map(|a| p.artists.get(a).copied().unwrap_or(0.0))
-            .fold(0.0f32, f32::min);
-        let raw = if min_a < -0.5 { max_a + min_a * 0.85 } else { max_a };
+        let max_a = arts.iter().map(taste).fold(0.0f32, f32::max);
+        let min_a = arts.iter().map(taste).fold(0.0f32, f32::min);
+        let raw = if min_a < -0.5 { max_a + min_a * 0.85 * damping } else { max_a };
         let affinity = (raw.signum() * (1.0 + raw.abs()).ln() / (1.0 + max_aff).ln()).clamp(-1.0, 1.0);
-        let known = arts
-            .iter()
-            .any(|a| p.artists.get(a).copied().unwrap_or(0.0) > 0.3);
+        let known = arts.iter().any(|a| taste(a) > 0.3);
         let has_feat = arts.iter().any(|a| p.feats.contains_key(a));
-        let src_base = match src {
+
+        let mut f: Features = [0.0; N_FEATURES];
+        f[F_BIAS] = 1.0;
+        f[F_SRC] = match src {
             0 => 1.0,
             1 => 0.9,
             2 => 0.7,
             _ => 0.6,
         };
-        let consensus = (hits.saturating_sub(1).min(3)) as f32;
-        let engage = engagement_bonus(&t, p.mode);
-        let emb_sim = cosine_sim(&track_embedding(&t), &p.taste_vec);
-        let novelty = if !known { 1.0 } else { 0.0 };
-        let mood_match = if matches!(p.mode, WaveMode::Calm | WaveMode::Energetic | WaveMode::NoWords) {
-            if p.mode.matches(&t) { 1.0 } else { -0.65 }
-        } else {
+        f[F_CONSENSUS] = hits.saturating_sub(1).min(3) as f32 / 3.0;
+        f[F_AFFINITY] = affinity;
+        f[F_ENGAGE] = engagement_bonus(&t, p.mode);
+        f[F_HAS_FEAT] = has_feat as u8 as f32;
+        f[F_EMBED] = cosine_sim(&info.embedding(), &p.taste_vec);
+        f[F_NOVELTY] = if known {
             0.0
-        };
-        let feat_vec = [
-            src_base,
-            consensus,
-            affinity,
-            engage,
-            has_feat as u8 as f32,
-            emb_sim,
-            novelty * if p.kind == WaveKind::Day { 1.0 } else { 0.2 },
-            mood_match,
-        ];
-        if let Ok(mut fm) = cached_track_features().lock() {
-            if fm.len() > 512 {
-                fm.clear();
-            }
-            fm.insert(t.id, (feat_vec, src, variant_char));
-        }
-
-        let mut score = if use_learned_mmr {
-            w.iter()
-                .zip(feat_vec.iter())
-                .map(|(a, b)| a * b)
-                .sum::<f32>()
-                + model.ucb_bonus_for_mode(src, p.mode)
-                + rand_f32() * 0.15 // tiny tie-breaker; exploration handled by UCB1
+        } else if p.kind == WaveKind::Day {
+            1.0
         } else {
-            src_base
-                + 0.35 * consensus
-                + affinity * if p.kind == WaveKind::Taste { 0.7 } else { 0.4 }
-                + engage
-                + if has_feat { 0.4 } else { 0.0 }
-                + if p.kind == WaveKind::Day && !known { 0.35 } else { 0.0 }
-                + mood_match * 1.4
-                + rand_f32() * 0.75
+            0.2
         };
-
-        // Co-occurrence bridge artist bonus (PPMI-style from playlists & history windows)
-        let cooc_bonus = arts
+        f[F_MOOD] = if !is_mood {
+            0.0
+        } else if p.mode.matches(&t) {
+            1.0
+        } else {
+            -0.65
+        };
+        f[F_COOC] = arts
             .iter()
             .filter_map(|a| p.cooc_artists.get(a).copied())
             .fold(0.0f32, f32::max);
-        score += cooc_bonus * 0.45;
-
-        // Waveform energy alignment relative to user's own median RMS (works for loud dubstep/riddim too)
+        f[F_PLAYLIST] = p.playlist_tracks.contains(&t.id) as u8 as f32;
+        f[F_TRANSITION] = next_map
+            .and_then(|m| m.get(&transition_key(&t)))
+            .map_or(0.0, |w| (w * 0.2 / 0.45).min(1.0));
+        f[F_SLOT] = model
+            .slot_genres
+            .get(slot)
+            .and_then(|m| m.get(&info.genre))
+            .map_or(0.0, |w| (w * 0.25 / 0.35).clamp(-1.0, 1.0));
+        f[F_REPLAY] = model.track_replays.get(&t.id).map_or(0.0, |r| (*r).min(4) as f32 / 4.0);
         if let Some(ws) = model.track_energy.get(&t.id) {
-            let delta_rms = ws.rms_energy - median_rms;
-            match p.mode {
-                WaveMode::Calm if delta_rms < -0.05 => score += 0.45,
-                WaveMode::Calm if delta_rms > 0.08 => score -= 0.45,
-                WaveMode::Energetic if delta_rms > 0.03 => score += 0.45,
-                WaveMode::Energetic if delta_rms < -0.10 => score -= 0.45,
-                _ => {}
-            }
-            if ws.intro_frac > 0.25 {
-                score -= 0.3; // long silence / dead intro
-            }
+            let delta = ws.rms_energy - median_rms;
+            f[F_ENERGY] = match p.mode {
+                WaveMode::Calm if delta < -0.05 => 1.0,
+                WaveMode::Calm if delta > 0.08 => -1.0,
+                WaveMode::Energetic if delta > 0.03 => 1.0,
+                WaveMode::Energetic if delta < -0.10 => -1.0,
+                _ => 0.0,
+            };
+            f[F_DEAD_INTRO] = (ws.intro_frac > 0.25) as u8 as f32;
         }
 
+        let mut score = if use_learned_mmr {
+            dot(&model.weights, &f)
+                + model.ucb_bonus_for_mode(src, p.mode)
+                + rand_f32() * 0.15 // tiny tie-breaker; exploration handled by UCB1
+        } else {
+            // Baseline: fixed hand-tuned weights, without embeddings, UCB1 or learning
+            let mut base = PRIOR_WEIGHTS;
+            base[F_BIAS] = 0.0;
+            base[F_AFFINITY] = if p.kind == WaveKind::Taste { 0.7 } else { 0.4 };
+            base[F_EMBED] = 0.0;
+            base[F_NOVELTY] = if p.kind == WaveKind::Day { 0.35 } else { 0.0 };
+            dot(&base, &f) + rand_f32() * 0.75
+        };
+
+        // --- fixed rules: user intent and safety nets, deliberately not learned ---
+
         // Script / language consistency (gentle nudge, relaxed in Discover)
-        let sc = detect_script(&t.title());
-        if sc == p.dominant_script {
+        if detect_script(&t.title()) == p.dominant_script {
             score += 0.12;
         } else if p.mode != WaveMode::Discover {
             score -= 0.20;
         }
-
         // Anti-junk SoundCloud upload filter (crowd rips, snippets, leaks, full albums)
         if is_junk_upload(&t) && !p.playlist_tracks.contains(&t.id) {
             score -= 1.2;
         }
-        // Obsession / replay boost (backward seek or Repeat::One)
-        if let Some(&rep) = model.track_replays.get(&t.id) {
-            score += (rep.min(4) as f32) * 0.15;
-        }
-        // Playlist co-occurrence anchor bonus
-        if p.playlist_tracks.contains(&t.id) {
-            score += 0.35;
-        }
-        // Time-of-day genre preference
-        if let Some(g) = t.genre.as_deref() {
-            let g_low = g.trim().to_lowercase();
-            if let Some(slot_map) = model.slot_genres.get(slot) {
-                if let Some(&sw) = slot_map.get(&g_low) {
-                    score += (sw * 0.25).clamp(-0.35, 0.35);
-                }
-            }
-            // Live skip-streak pivot: push away genres skipped back-to-back
-            if avoid_genres.contains(&g_low) {
-                score -= 0.9;
-            }
+        // Live skip-streak pivot
+        if avoid_genres.contains(&info.genre) {
+            score -= 0.9;
         }
         if arts.iter().any(|a| avoid_artists.contains(a)) {
-            score -= 1.1;
+            score -= 1.1 * damping;
         }
-        // Transition bonus: tracks that flowed well after the previous track
-        if let Some(prev_key) = &p.last_track_key {
-            if let Some(next_map) = model.transitions.get(prev_key) {
-                let tk = transition_key(&t);
-                if let Some(&tw) = next_map.get(&tk) {
-                    score += (tw * 0.2).min(0.45);
-                }
-            }
-        }
-
         let plays = t.playback_count.unwrap_or(0) as f32;
         match p.mode {
             WaveMode::Discover if known => score -= 1.2,
@@ -1769,148 +1970,103 @@ pub fn generate(api: &Client, p: &Profile, count: usize) -> Vec<Track> {
             WaveMode::Popular => score += (plays.max(1.0).log10() - 4.0).clamp(-1.0, 2.0) * 0.6,
             _ => {}
         }
-        // Soft recency decay (allows occasional replays instead of hard-dropping 25–60 tracks)
+        // Soft recency decay (allows occasional replays)
         if let Some(pen) = p.soft_recent.get(&t.id) {
             score -= *pen;
         }
         if arts.iter().any(|a| p.recent_artists.contains(a)) {
             score -= 0.9;
         }
-        // Dampen penalty if user genuinely loves this artist (multiple likes)
-        let _ = &p.artist_like_counts;
-        scored.push((score, t, src));
+        scored.push(Candidate { score, track: t, info, src, feats: f });
     }
-    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    scored.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
 
     // --- strict canonical dedupe + MMR diversity selection ---
     let cap: u8 = if p.mode == WaveMode::Favorite || radio { 2 } else { 1 };
-    let mut pool: Vec<(f32, Track, u8)> = Vec::with_capacity(scored.len());
+    let mut pool: Vec<Candidate> = Vec::with_capacity(scored.len());
     let mut seen_canon: HashSet<String> = HashSet::new();
-    for (sc, t, src) in scored {
-        if let Some(ck) = canonical_key(&t) {
+    for c in scored {
+        if let Some(ck) = c.info.canonical_key() {
             if !seen_canon.insert(ck) {
                 continue;
             }
         }
         // Also guard against near-duplicate titles by the same primary artist
-        if pool
-            .iter()
-            .take(40)
-            .any(|(_, prev, _)| is_near_duplicate(prev, &t))
-        {
+        if pool.iter().take(40).any(|prev| prev.info.is_near_duplicate(&c.info)) {
             continue;
         }
-        pool.push((sc, t, src));
+        pool.push(c);
     }
 
     let mut per_artist: HashMap<String, u8> = HashMap::new();
-    let mut out: Vec<Track> = Vec::new();
+    let mut chosen: Vec<Candidate> = Vec::new();
     if use_learned_mmr {
         // Z-score normalize relevance before MMR so feature scales never swallow diversity penalty
         if pool.len() > 1 {
             let n = pool.len() as f32;
-            let mean = pool.iter().map(|(r, _, _)| *r).sum::<f32>() / n;
-            let std = (pool.iter().map(|(r, _, _)| (*r - mean).powi(2)).sum::<f32>() / n)
+            let mean = pool.iter().map(|c| c.score).sum::<f32>() / n;
+            let std = (pool.iter().map(|c| (c.score - mean).powi(2)).sum::<f32>() / n)
                 .sqrt()
                 .max(0.15);
-            for (r, _, _) in &mut pool {
-                *r = (*r - mean) / std;
+            for c in &mut pool {
+                c.score = (c.score - mean) / std;
             }
         }
         // MMR greedy selection with up to 2 reserved slots for non-related discovery sources
-        let lambda = 0.72f32;
-        let mut discovery_slots_used = 0u8;
-        while out.len() < count && !pool.is_empty() {
-            let need_discovery = discovery_slots_used < 2 && out.len() >= 3 && (out.len() % 4 == 3);
-            let mut best_idx = None;
-            let mut best_mmr = f32::NEG_INFINITY;
-            for (i, (rel, cand, src)) in pool.iter().enumerate() {
-                if need_discovery && *src == 0 {
-                    continue;
-                }
-                let arts = track_artists(cand);
-                if arts.iter().any(|a| per_artist.get(a).copied().unwrap_or(0) >= cap) {
-                    continue;
-                }
-                let max_sim = out
-                    .iter()
-                    .map(|sel| mmr_pair_sim(cand, sel))
-                    .fold(0.0f32, f32::max);
-                let mmr = lambda * (*rel) - (1.0 - lambda) * max_sim * 2.2;
-                if mmr > best_mmr {
-                    best_mmr = mmr;
-                    best_idx = Some(i);
-                }
+        let mut discovery_used = 0u8;
+        while chosen.len() < count && !pool.is_empty() {
+            let need_discovery = discovery_used < 2 && chosen.len() % 4 == 3;
+            let mut best = pick_mmr(&pool, &chosen, &per_artist, cap, need_discovery);
+            if best.is_none() && need_discovery {
+                best = pick_mmr(&pool, &chosen, &per_artist, cap, false);
             }
-            // Fallback without discovery filter if no non-related candidate remained
-            if best_idx.is_none() && need_discovery {
-                for (i, (rel, cand, _)) in pool.iter().enumerate() {
-                    let arts = track_artists(cand);
-                    if arts.iter().any(|a| per_artist.get(a).copied().unwrap_or(0) >= cap) {
-                        continue;
-                    }
-                    let max_sim = out
-                        .iter()
-                        .map(|sel| mmr_pair_sim(cand, sel))
-                        .fold(0.0f32, f32::max);
-                    let mmr = lambda * (*rel) - (1.0 - lambda) * max_sim * 2.2;
-                    if mmr > best_mmr {
-                        best_mmr = mmr;
-                        best_idx = Some(i);
-                    }
-                }
-            }
-            let Some(idx) = best_idx else {
-                if out.len() < count / 2 {
-                    let (_, t, _) = pool.remove(0);
-                    out.push(t);
-                    continue;
-                }
-                break;
+            let idx = match best {
+                Some(i) => i,
+                None if chosen.len() < count / 2 => 0, // ignore the cap rather than return too little
+                None => break,
             };
-            let (_, picked, src) = pool.remove(idx);
-            if src != 0 {
-                discovery_slots_used += 1;
+            let picked = pool.remove(idx);
+            if picked.src != 0 {
+                discovery_used += 1;
             }
-            let mut arts = track_artists(&picked);
-            if arts.is_empty() {
-                arts.push(norm(&picked.artist()));
-            }
-            for a in arts {
-                *per_artist.entry(a).or_default() += 1;
-            }
-            out.push(picked);
+            count_artists(&picked.info, &mut per_artist);
+            chosen.push(picked);
         }
     } else {
-        let mut rest: Vec<Track> = Vec::new();
-        for (_, t, _) in pool {
-            let mut arts = track_artists(&t);
-            if arts.is_empty() {
-                arts.push(norm(&t.artist()));
-            }
-            if arts.iter().any(|a| per_artist.get(a).copied().unwrap_or(0) >= cap) {
-                rest.push(t);
-                continue;
-            }
-            for a in arts {
-                *per_artist.entry(a).or_default() += 1;
-            }
-            out.push(t);
-            if out.len() >= count {
+        let mut rest: Vec<Candidate> = Vec::new();
+        for c in pool {
+            if chosen.len() >= count {
                 break;
             }
+            if over_cap(&c.info, &per_artist, cap) {
+                rest.push(c);
+                continue;
+            }
+            count_artists(&c.info, &mut per_artist);
+            chosen.push(c);
         }
-        if out.len() < count / 2 {
-            out.extend(rest.into_iter().take(count / 2 - out.len()));
+        if chosen.len() < count / 2 {
+            let missing = count / 2 - chosen.len();
+            chosen.extend(rest.into_iter().take(missing));
         }
     }
-    model.save();
-    out
+
+    // Only the tracks actually delivered can be played, so only their features are kept
+    if let Ok(mut fm) = cached_track_features().lock() {
+        if fm.len() > 512 {
+            fm.clear();
+        }
+        for c in &chosen {
+            fm.insert(c.track.id, (c.feats, c.src, variant_char));
+        }
+    }
+    chosen.into_iter().map(|c| c.track).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::Client;
 
     fn track(artist: &str, title: &str) -> Track {
         serde_json::from_value(serde_json::json!({
@@ -1941,10 +2097,16 @@ mod tests {
         let a = track("Artist", "Artist - Night Drive (feat. Guest) [prod. X]");
         let b = track("Artist", "Night Drive (Official Audio)");
         let remix = track("Artist", "Night Drive (Remix)");
-        assert_eq!(canonical_key(&a), canonical_key(&b));
-        assert_ne!(canonical_key(&a), canonical_key(&remix));
-        assert!(is_near_duplicate(&a, &b));
-        assert!(!is_near_duplicate(&a, &remix));
+        let repost = track("Other Account", "Artist - Night Drive");
+        let (a, b, remix, repost) = (TrackInfo::new(&a), TrackInfo::new(&b), TrackInfo::new(&remix), TrackInfo::new(&repost));
+        assert_eq!(a.canonical_key(), b.canonical_key());
+        assert_eq!(a.canonical_key(), repost.canonical_key());
+        assert_ne!(a.canonical_key(), remix.canonical_key());
+        assert!(a.is_near_duplicate(&b));
+        assert!(!a.is_near_duplicate(&remix));
+        let x = TrackInfo::new(&track("Artist", "Night Drive - Slowed"));
+        let y = TrackInfo::new(&track("Artist", "Ocean - Slowed"));
+        assert_ne!(x.canonical_key(), y.canonical_key());
     }
 
     #[test]
@@ -1985,5 +2147,35 @@ mod tests {
         assert_eq!(detect_script("Night Drive"), "latin");
         assert_eq!(detect_script("Ночной Драйв"), "cyrillic");
         assert!(genre_skip_thresholds(Some("Deep House")).0 > genre_skip_thresholds(Some("Trap")).0);
+    }
+
+    #[test]
+    fn words_match_only_whole() {
+        assert!(!is_junk_upload(&track("A", "Bleak Crowded Concerto")));
+        assert!(!has_word("alive", "live"));
+        assert!(!has_word("meditation", "edit"));
+        assert!(has_word("song (live)", "live"));
+        assert!(has_word("lo-fi beats", "lo-fi"));
+    }
+
+    #[test]
+    fn partial_listen_is_not_a_positive_signal() {
+        let y = learning_target(30.0, 300.0, false, 8.0, 25.0);
+        assert!(y < 0.5, "{y}");
+        assert!(learning_target(3.0, 300.0, false, 8.0, 25.0) == 0.0);
+        assert!(learning_target(280.0, 300.0, false, 8.0, 25.0) > 0.9);
+    }
+
+    #[test]
+    fn old_model_file_is_migrated_keeping_cooldowns() {
+        let old = r#"{"weights":[1,1,1,1,1,1,1,1],"src_pulls":[9,9,9,9],"src_rewards":[1,1,1,1],
+            "ab_a":{"plays":5,"likes":1,"skips":1,"total_listen_sec":3},
+            "ab_b":{"plays":0,"likes":0,"skips":0,"total_listen_sec":0},
+            "batch_count":7,"track_cooldowns":{"42":99}}"#;
+        let mut m: WaveModel = serde_json::from_str(old).unwrap();
+        m.migrate();
+        assert_eq!(m.weights.len(), N_FEATURES);
+        assert_eq!(m.ab_a.plays, 0);
+        assert_eq!(m.track_cooldowns[&42], 99);
     }
 }

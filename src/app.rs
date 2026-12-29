@@ -206,6 +206,8 @@ enum Msg {
         kind: WaveKind,
         tracks: Vec<Track>,
         append: bool,
+        /// which `start_wave` call this answers
+        generation: u64,
     },
     ScToken(Result<String, String>),
     ScMe(Result<Me, String>),
@@ -408,6 +410,12 @@ pub struct App {
 
     // wave
     wave: Option<WaveKind>,
+    /// number of the latest wave request: older answers are dropped
+    wave_gen: u64,
+    /// the track that is loaded and still has no listen/skip outcome
+    listening: Option<Track>,
+    /// this playback already counted as a replay
+    replay_counted: bool,
     /// the track for "Track radio"
     radio_seed: Option<Track>,
     sleep: Option<SleepTimer>,
@@ -589,6 +597,9 @@ impl App {
             toast: None,
             media: crate::media::Media::new(cc),
             wave_loading: false,
+            wave_gen: 0,
+            listening: None,
+            replay_counted: false,
             wave_mode: WaveMode::Mix,
             relax: false,
             relax_mouse: Instant::now(),
@@ -805,15 +816,44 @@ impl App {
         });
     }
 
+    /// The loaded track is being replaced before its end: record the skip (or partial listen).
+    /// Every way of changing tracks goes through here.
+    fn record_leaving(&mut self, next_id: u64) {
+        let Some(t) = self.listening.take() else { return };
+        if t.id == next_id {
+            return; // restarting the same track is not a skip
+        }
+        let Some(pos) = self.player.as_ref().map(|p| p.position()) else { return };
+        let dur = (t.full_duration.unwrap_or(t.duration) as f64) / 1000.0;
+        let artists = wave::track_artists(&t);
+        let liked_cnt = self
+            .library
+            .likes
+            .iter()
+            .filter(|lt| wave::track_artists(lt).iter().any(|a| artists.contains(a)))
+            .count() as u32;
+        let delta = wave::record_skip_or_listen(&t, pos, dur, liked_cnt);
+        if delta.abs() > 0.001 {
+            self.library.feedback(&t, delta);
+        }
+    }
+
+    /// The loaded track reached its end.
+    fn record_completed(&mut self, repeat: bool) {
+        let Some(t) = self.listening.take() else { return };
+        let delta = wave::record_finish(&t, repeat);
+        self.library.feedback(&t, delta);
+    }
+
     fn play_queue_index(&mut self, ctx: &egui::Context, idx: usize) {
         let Some(track) = self.queue.get(idx).cloned() else {
             return;
         };
+        self.record_leaving(track.id);
+        self.replay_counted = false;
         self.current = Some(idx);
         if self.wave.is_some() {
             wave::mark_playing_track(track.id);
-        } else {
-            wave::record_manual_play(&track);
         }
         self.loading_stream = true;
         self.loaded_at = None;
@@ -821,15 +861,22 @@ impl App {
         if let Some(p) = &self.player {
             p.stop();
         }
-        let (api, tx, ctx) = (self.api.clone(), self.tx.clone(), ctx.clone());
+        let (api, tx, ctx_bg) = (self.api.clone(), self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let result = api.stream_url_fresh(&track);
             let _ = tx.send(Msg::Stream {
                 track_id: track.id,
                 result,
             });
-            ctx.request_repaint();
+            ctx_bg.request_repaint();
         });
+
+        // Two early skips in a row: keep the chosen track and rebuild what comes after it
+        if self.wave.is_some() && !self.wave_loading && wave::should_refresh_for_skip_streak() {
+            wave::acknowledge_skip_pivot();
+            self.queue.truncate(idx + 1);
+            self.start_wave(ctx, true);
+        }
     }
 
     fn current_track(&self) -> Option<&Track> {
@@ -1000,8 +1047,8 @@ impl App {
                         }
                     }
                 }
-                Msg::Wave { kind, tracks, append } => {
-                    if self.wave != Some(kind) {
+                Msg::Wave { kind, tracks, append, generation } => {
+                    if generation != self.wave_gen || self.wave != Some(kind) {
                         continue;
                     }
                     self.wave_loading = false;
@@ -1019,6 +1066,8 @@ impl App {
                         self.status = None;
                         self.fail_streak = 0;
                         self.queue = tracks;
+                        // changing the wave mode is not a skip of the song that was playing
+                        self.listening = None;
                         self.play_queue_index(ctx, 0);
                     }
                 }
@@ -1289,6 +1338,7 @@ impl App {
                                 p.load(&url);
                                 p.set_volume(self.volume);
                                 self.loaded_at = Some(Instant::now());
+                                self.listening = Some(track.clone());
                             }
                             self.library.push_history(&track);
                             self.toast = Some((track.clone(), Instant::now()));
@@ -1529,6 +1579,9 @@ impl App {
                 self.wave = None;
                 self.radio_seed = None;
                 self.queue = list;
+                if let Some(t) = self.queue.get(i) {
+                    wave::record_manual_play(t);
+                }
                 self.play_queue_index(ctx, i);
             }
             Action::Prev => {
@@ -1542,33 +1595,8 @@ impl App {
             }
             Action::Next => {
                 self.fail_streak = 0;
-                // Graduated skip/listen feedback + live skip-streak pivot + online model update
-                let mut pivot_wave = false;
-                if let (Some(_), Some(p), Some(t)) = (self.wave, &self.player, self.current_track().cloned())
-                {
-                    if self.loaded_at.is_some() {
-                        let pos = p.position();
-                        let dur = (t.full_duration.unwrap_or(t.duration) as f64) / 1000.0;
-                        let liked_cnt = self
-                            .library
-                            .likes
-                            .iter()
-                            .filter(|lt| {
-                                let la = wave::track_artists(lt);
-                                wave::track_artists(&t).iter().any(|a| la.contains(a))
-                            })
-                            .count() as u32;
-                        let delta = wave::record_skip_or_listen(&t, pos, dur, liked_cnt);
-                        if delta.abs() > 0.001 {
-                            self.library.feedback(&t, delta);
-                        }
-                        pivot_wave = wave::should_refresh_for_skip_streak();
-                    }
-                }
-                if pivot_wave && !self.wave_loading {
-                    wave::reset_skip_streak();
-                    self.start_wave(ctx, false);
-                } else if let Some(n) = self.next_index() {
+                // the skip is recorded inside play_queue_index
+                if let Some(n) = self.next_index() {
                     self.play_queue_index(ctx, n);
                 }
             }
@@ -1582,8 +1610,9 @@ impl App {
                     let cur_pos = p.position();
                     p.seek(s);
                     // Backward seek >= 10s indicates replay/obsession ("vício")
-                    if self.wave.is_some() && self.loaded_at.is_some() && cur_pos - s >= 10.0 {
+                    if !self.replay_counted && self.loaded_at.is_some() && cur_pos - s >= 10.0 {
                         if let Some(t) = self.current_track().cloned() {
+                            self.replay_counted = true;
                             let delta = wave::record_replay(&t);
                             self.library.feedback(&t, delta);
                         }
@@ -1920,6 +1949,8 @@ impl App {
         // Smoothly refresh a stale Wave queue if the user returned after >= 2 hours idle
         let append = append && !wave::is_session_stale();
         self.wave_loading = true;
+        self.wave_gen += 1;
+        let generation = self.wave_gen;
         if !append {
             self.status = Some(crate::i18n::tf(
                 "Собираю «{}»…",
@@ -1938,7 +1969,7 @@ impl App {
         let (api, tx, ctx) = (self.api.clone(), self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let tracks = wave::generate(&api, &profile, 15);
-            let _ = tx.send(Msg::Wave { kind, tracks, append });
+            let _ = tx.send(Msg::Wave { kind, tracks, append, generation });
             ctx.request_repaint();
         });
     }
@@ -5845,26 +5876,18 @@ impl eframe::App for App {
                     // "end of track" sleep timer: stop playing
                     self.sleep = None;
                     self.loaded_at = None;
+                    self.record_completed(false);
                     self.status =
                         Some(crate::i18n::t("Таймер сна: музыка на паузе. Спокойной ночи 🌙").to_string());
                 } else if self.repeat == Repeat::One {
                     p.seek(0.0);
                     p.resume();
                     self.loaded_at = Some(Instant::now());
-                    if self.wave.is_some() {
-                        if let Some(t) = self.current_track().cloned() {
-                            let delta = wave::record_finish(&t, true);
-                            self.library.feedback(&t, delta);
-                        }
-                    }
+                    // only the first loop counts: a night on repeat must not take over the profile
+                    self.record_completed(true);
                 } else {
                     self.loaded_at = None;
-                    if self.wave.is_some() {
-                        if let Some(t) = self.current_track().cloned() {
-                            let delta = wave::record_finish(&t, false);
-                            self.library.feedback(&t, delta);
-                        }
-                    }
+                    self.record_completed(false);
                     if let Some(n) = self.next_index() {
                         self.play_queue_index(ctx, n);
                     }

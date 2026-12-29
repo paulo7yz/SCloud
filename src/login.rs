@@ -178,9 +178,100 @@ static BRIDGE: Mutex<Option<std::sync::Arc<Bridge>>> = Mutex::new(None);
 /// How long the bridge lives without requests before closing (seconds).
 const BRIDGE_IDLE_SECS: u64 = 45;
 
+fn dd_cookie_path() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("SCloud")
+        .join("datadome.cookie")
+}
+
+fn save_dd_cookie(raw_cookie: &str) {
+    let path = dd_cookie_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, raw_cookie);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+fn load_dd_cookie() -> Option<String> {
+    let s = std::fs::read_to_string(dd_cookie_path()).ok()?;
+    let s = s.trim().to_string();
+    if s.contains("datadome=") {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+fn extract_dd_value(cookie_str: &str) -> Option<String> {
+    let rest = cookie_str.split("datadome=").nth(1)?;
+    let val = rest.split(';').next()?.trim();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val.to_string())
+    }
+}
+
+/// Atomically replace the `datadome` entry in WebKitGTK's Netscape cookie jar (`webview/cookies`).
+/// Must be called when no `--sc-bridge` process is running so WebKitGTK loads it cleanly on startup.
+fn sync_dd_to_cookie_jar() -> bool {
+    let Some(raw) = load_dd_cookie() else {
+        return false;
+    };
+    let Some(val) = extract_dd_value(&raw) else {
+        return false;
+    };
+    let jar_path = webview_data_dir().join("cookies");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1_800_000_000);
+    let expires = now + 31_536_000;
+    let new_line = format!(".soundcloud.com\tTRUE\t/\tTRUE\t{expires}\tdatadome\t{val}\tLax");
+
+    let mut lines: Vec<String> = std::fs::read_to_string(&jar_path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| {
+            let cols: Vec<&str> = l.split('\t').collect();
+            !(cols.len() >= 6 && cols[5] == "datadome" && cols[0].contains("soundcloud.com"))
+        })
+        .map(|l| l.to_string())
+        .collect();
+    lines.push(new_line);
+    let content = format!("{}\n", lines.join("\n"));
+
+    if let Some(parent) = jar_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = jar_path.with_extension("tmp");
+    if std::fs::write(&tmp, content).is_err() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &jar_path).is_ok()
+}
+
+const CAPTCHA_SOLVED_SENTINEL: &str = "__captcha_solved__";
+
 fn start_bridge() -> Result<Bridge, String> {
     if !cfg!(any(windows, target_os = "linux")) {
         return Err("ponte de navegador disponível apenas no Windows e Linux".into());
+    }
+    // Sync any persisted DataDome cookie into the jar BEFORE WebKitGTK starts
+    let synced = sync_dd_to_cookie_jar();
+    if synced {
+        log_bridge_error("datadome sincronizado no cookie jar antes de iniciar bridge");
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let stderr_stdio = dirs::data_local_dir()
@@ -215,9 +306,12 @@ fn start_bridge() -> Result<Bridge, String> {
                 continue;
             };
             let Some(id) = v["id"].as_u64() else { continue };
-            let res = match v["error"].as_str() {
-                Some(e) => Err(e.to_string()),
-                None => Ok(v["status"].as_u64().unwrap_or(0) as u16),
+            let res = if v["captcha_solved"].as_bool() == Some(true) {
+                Err(CAPTCHA_SOLVED_SENTINEL.to_string())
+            } else if let Some(e) = v["error"].as_str() {
+                Err(e.to_string())
+            } else {
+                Ok(v["status"].as_u64().unwrap_or(0) as u16)
             };
             if let Some(tx) = p2.lock().unwrap().remove(&id) {
                 let _ = tx.send(res);
@@ -255,6 +349,21 @@ fn bridge() -> Result<std::sync::Arc<Bridge>, String> {
     Ok(b)
 }
 
+fn wait_bridge_exit() {
+    let prev = {
+        let mut slot = BRIDGE.lock().unwrap();
+        slot.take()
+    };
+    if let Some(b) = prev {
+        for _ in 0..40 {
+            if !b.alive.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
 /// Run a request from the soundcloud.com page. Returns the HTTP status.
 pub fn browser_fetch(
     method: &str,
@@ -262,8 +371,14 @@ pub fn browser_fetch(
     token: &str,
     body: Option<serde_json::Value>,
 ) -> Result<u16, String> {
-    // if the bridge closed from idleness right at the moment of the request, start a new one and retry
     let res = match browser_fetch_once(method, url, token, body.clone()) {
+        Err(e) if e == CAPTCHA_SOLVED_SENTINEL => {
+            // Wait for old bridge to exit completely so WebKitGTK doesn't overwrite cookies on shutdown,
+            // then start a fresh bridge with the newly written datadome cookie in webview/cookies.
+            wait_bridge_exit();
+            let _ = sync_dd_to_cookie_jar();
+            browser_fetch_once(method, url, token, body)
+        }
         Err(e) if e.contains("fechou") || e.contains("não responde") => {
             browser_fetch_once(method, url, token, body)
         }
@@ -418,83 +533,6 @@ pub fn run_bridge() {
         Err(_) => std::process::exit(2),
     };
 
-    fn dd_cookie_path() -> PathBuf {
-        dirs::data_local_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("SCloud")
-            .join("datadome.cookie")
-    }
-
-    fn save_dd_cookie(raw_cookie: &str) {
-        let path = dd_cookie_path();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&path, raw_cookie);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        }
-    }
-
-    fn load_dd_cookie() -> Option<String> {
-        let s = std::fs::read_to_string(dd_cookie_path()).ok()?;
-        let s = s.trim().to_string();
-        if s.contains("datadome=") {
-            Some(s)
-        } else {
-            None
-        }
-    }
-
-    fn apply_dd_cookie(wv: &wry::WebView, raw_cookie: &str, val: &str) -> bool {
-        // Delete existing datadome cookies first so WebKitGTK doesn't send a stale duplicate
-        for target_url in ["https://soundcloud.com", "https://api-v2.soundcloud.com"] {
-            if let Ok(cookies) = wv.cookies_for_url(target_url) {
-                for c in cookies {
-                    if c.name() == "datadome" {
-                        let _ = wv.delete_cookie(&c);
-                    }
-                }
-            }
-        }
-        let cookie_obj = match wry::cookie::Cookie::parse(raw_cookie.to_string()) {
-            Ok(mut c) => {
-                if c.domain().is_none() {
-                    c.set_domain(".soundcloud.com");
-                }
-                if c.path().is_none() {
-                    c.set_path("/");
-                }
-                c
-            }
-            Err(_) => wry::cookie::Cookie::build(("datadome", val.to_string()))
-                .domain(".soundcloud.com")
-                .path("/")
-                .secure(true)
-                .same_site(wry::cookie::SameSite::Lax)
-                .build(),
-        };
-        match wv.set_cookie(&cookie_obj) {
-            Ok(()) => true,
-            Err(e) => {
-                eprintln!("[bridge] falha em set_cookie: {e}");
-                false
-            }
-        }
-    }
-
-    fn extract_dd_value(cookie_str: &str) -> Option<String> {
-        let rest = cookie_str.split("datadome=").nth(1)?;
-        let val = rest.split(';').next()?.trim();
-        if val.is_empty() {
-            None
-        } else {
-            Some(val.to_string())
-        }
-    }
-
     fn emit_stdout(val: &serde_json::Value) {
         let mut out = std::io::stdout();
         let _ = writeln!(out, "{val}");
@@ -577,14 +615,6 @@ pub fn run_bridge() {
     let mut retried_ids: HashSet<u64> = HashSet::new();
     let mut active_captcha: Option<ActiveCaptcha> = None;
     let mut pending_dd_cookie: Option<String> = None;
-    let mut override_dd: Option<String> = None;
-    if let Some(saved_raw) = load_dd_cookie() {
-        if let Some(val) = extract_dd_value(&saved_raw) {
-            let ok = apply_dd_cookie(&webview, &saved_raw, &val);
-            eprintln!("[bridge] datadome restaurado do disco (dd_len={}, set_cookie={ok})", val.len());
-            override_dd = Some(val);
-        }
-    }
     let mut last_activity = std::time::Instant::now();
     let idle = Duration::from_secs(BRIDGE_IDLE_SECS);
     let captcha_timeout = Duration::from_secs(110);
@@ -630,19 +660,12 @@ pub fn run_bridge() {
                 last_activity = std::time::Instant::now();
                 if cmd == "__ready__" {
                     ready = true;
-                    // Verify WebKitGTK cookie jar matches the refreshed datadome cookie before sending retries
-                    if let Some(raw_cookie) = pending_dd_cookie.take() {
-                        if let Some(val) = extract_dd_value(&raw_cookie) {
-                            let jar_matches = get_datadome(&webview).as_deref() == Some(val.as_str());
-                            if !jar_matches {
-                                let ok = apply_dd_cookie(&webview, &raw_cookie, &val);
-                                eprintln!("[bridge] reaplicando datadome no cookie jar (set_cookie={ok})");
-                            }
-                            let after_matches = get_datadome(&webview).as_deref() == Some(val.as_str());
-                            eprintln!("[bridge] ready com datadome (cookie_match={after_matches}, dd_len={})", val.len());
-                        }
+                    let _ = &mut pending_dd_cookie;
+                    let dd = get_datadome(&webview);
+                    if let Some(saved_val) = load_dd_cookie().and_then(|s| extract_dd_value(&s)) {
+                        let matched = dd.as_deref() == Some(saved_val.as_str());
+                        eprintln!("[bridge] ready (jar_dd_len={}, cookie_match={matched})", dd.as_deref().map(|s| s.len()).unwrap_or(0));
                     }
-                    let dd = override_dd.clone().or_else(|| get_datadome(&webview));
                     while let Some(c) = queue.pop_front() {
                         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&c) {
                             if let Some(id) = v["id"].as_u64() {
@@ -662,16 +685,12 @@ pub fn run_bridge() {
                         let src = v["__dd_src__"].as_str().unwrap_or("unknown");
                         if let Some(val) = extract_dd_value(cookie_str) {
                             if let Some(cap) = active_captcha.take() {
-                                let set_ok = apply_dd_cookie(&webview, cookie_str, &val);
                                 save_dd_cookie(cookie_str);
-                                eprintln!("[bridge] captcha resolvido ({src}, dd_len={}, set_cookie={set_ok}); reenviando requisicao", val.len());
-                                override_dd = Some(val);
-                                pending_dd_cookie = Some(cookie_str.to_string());
+                                eprintln!("[bridge] captcha resolvido ({src}, dd_len={}); reiniciando bridge com cookie novo", val.len());
                                 window.set_visible(false);
-                                ready = false;
-                                retried_ids.insert(cap.id);
-                                queue.push_front(cap.cmd);
-                                let _ = webview.load_url("https://soundcloud.com/discover");
+                                emit_stdout(&serde_json::json!({ "id": cap.id, "status": 403, "captcha_solved": true }));
+                                std::thread::sleep(Duration::from_millis(80));
+                                std::process::exit(0);
                             }
                         }
                         return;
@@ -724,7 +743,7 @@ pub fn run_bridge() {
                             in_flight.insert(id, cmd.clone());
                         }
                     }
-                    let dd = override_dd.clone().or_else(|| get_datadome(&webview));
+                    let dd = get_datadome(&webview);
                     if let Some(js) = script(&cmd, dd.as_deref()) {
                         let _ = webview.evaluate_script(&js);
                     }

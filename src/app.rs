@@ -2572,7 +2572,14 @@ impl App {
     fn ui_wave_hero(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let w = ui.available_width();
         let h = 460.0;
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(
+            Vec2::new(w, h),
+            Sense {
+                click: false,
+                drag: false,
+                focusable: false,
+            },
+        );
         let time = ui.input(|i| i.time) as f32;
         let playing_wave = self.wave.is_some()
             && self.current_track().is_some()
@@ -2640,12 +2647,37 @@ impl App {
             egui::FontId::new(14.0, fam_semi()),
             Color32::from_white_alpha(200),
         );
-        ui.interact(
-            sub_rect.expand2(Vec2::new(12.0, 6.0)),
-            ui.id().with("wave_ab_tip"),
-            Sense::hover(),
-        )
-        .on_hover_ui(|ui| {
+        // Subtle A/B pill in top-right of the Wave stage + hover on title/subtitle
+        let pill_rect = Rect::from_min_size(
+            Pos2::new(stage.right() - 62.0, stage.top() + 14.0),
+            Vec2::new(48.0, 22.0),
+        );
+        let pill_resp = ui.interact(pill_rect, ui.id().with("wave_ab_pill"), Sense::hover());
+        let title_rect = Rect::from_min_size(tpos, tg.size()).union(sub_rect).expand2(Vec2::new(14.0, 8.0));
+        let title_resp = ui.interact(title_rect, ui.id().with("wave_ab_tip"), Sense::hover());
+        let show_tip = pill_resp.hovered() || title_resp.hovered();
+        p.rect_filled(
+            pill_rect,
+            11.0,
+            if show_tip {
+                Color32::from_white_alpha(48)
+            } else {
+                Color32::from_black_alpha(110)
+            },
+        );
+        p.rect_stroke(
+            pill_rect,
+            11.0,
+            Stroke::new(1.0, Color32::from_white_alpha(if show_tip { 120 } else { 55 })),
+        );
+        p.text(
+            pill_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "A/B",
+            egui::FontId::new(11.0, fam_semi()),
+            Color32::from_white_alpha(if show_tip { 255 } else { 200 }),
+        );
+        let draw_ab_tip = |ui: &mut egui::Ui| {
             let m = wave::WaveModel::load();
             ui.label(
                 RichText::new("Experimento A/B do Wave")
@@ -2674,7 +2706,9 @@ impl App {
                 .color(Color32::from_rgb(130, 230, 150))
                 .size(12.0),
             );
-        });
+        };
+        pill_resp.on_hover_cursor(egui::CursorIcon::Help).on_hover_ui(draw_ab_tip);
+        title_resp.on_hover_cursor(egui::CursorIcon::Help).on_hover_ui(draw_ab_tip);
 
         let track = self.wave.and(self.current_track().cloned());
         let cover_y = ty + tg.size().y + 44.0;

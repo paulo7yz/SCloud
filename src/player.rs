@@ -8,29 +8,33 @@ pub struct Player {
 
 impl Player {
     pub fn new() -> Result<Self, String> {
-        let mpv = Mpv::new().map_err(|e| format!("libmpv: {e:?}"))?;
-        // audio only, no video window; at the end of a track don't quit, set eof-reached instead
-        for (k, v) in [
-            ("vid", "no"),
-            ("video", "no"),
-            ("ytdl", "no"),
-            ("config", "no"),
-            ("load-scripts", "no"),
-            ("osc", "no"),
-            ("osd-level", "0"),
-            ("audio-file-auto", "no"),
-            ("sub-auto", "no"),
-            ("ad-lavc-threads", "1"),
-            ("keep-open", "yes"),
-            // changing the speed changes the pitch too, which is how "slowed" / "nightcore" sound
-            ("audio-pitch-correction", "no"),
-            // by default mpv buffers up to ~150 MB of stream; a couple of megabytes is enough for music
-            ("cache", "yes"),
-            ("demuxer-max-bytes", "6MiB"),
-            ("demuxer-max-back-bytes", "2MiB"),
-        ] {
-            let _ = mpv.set_property(k, v);
-        }
+        let mpv = Mpv::with_initializer(|init| {
+            // Apply startup options BEFORE mpv_initialize so Lua scripts/OSC/config never spawn.
+            for (k, v) in [
+                ("vid", "no"),
+                ("video", "no"),
+                ("ytdl", "no"),
+                ("config", "no"),
+                ("load-scripts", "no"),
+                ("osc", "no"),
+                ("osd-level", "0"),
+                ("audio-file-auto", "no"),
+                ("sub-auto", "no"),
+                ("ad-lavc-threads", "1"),
+                ("af-threads", "1"),
+                ("keep-open", "yes"),
+                // changing the speed changes the pitch too, which is how "slowed" / "nightcore" sound
+                ("audio-pitch-correction", "no"),
+                // by default mpv buffers up to ~150 MB of stream; a couple of megabytes is enough for music
+                ("cache", "yes"),
+                ("demuxer-max-bytes", "6MiB"),
+                ("demuxer-max-back-bytes", "2MiB"),
+            ] {
+                let _ = init.set_option(k, v);
+            }
+            Ok(())
+        })
+        .map_err(|e| format!("libmpv: {e:?}"))?;
         let _ = mpv.set_property("volume", 80i64);
         Ok(Self { mpv })
     }

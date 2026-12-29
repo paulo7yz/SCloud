@@ -170,10 +170,18 @@ impl Fx {
         if self.bass > 0.5 {
             f.push(format!("bass=g={:.1}:f=100:w=0.6", self.bass));
         }
+        let mut eq_parts: Vec<String> = Vec::new();
         for (freq, g) in EQ_BANDS.iter().zip(self.eq) {
             if g.abs() > 0.2 {
-                f.push(format!("equalizer=f={freq}:t=o:w=1:g={g:.1}"));
+                // 1-octave bandwidth in Hz: f * (sqrt(2) - 1/sqrt(2)) ≈ f * 0.7071
+                let w = ((*freq as f32) * 0.7071).round().max(10.0) as u32;
+                eq_parts.push(format!("c0 f={freq} w={w} g={g:.1} t=0"));
+                eq_parts.push(format!("c1 f={freq} w={w} g={g:.1} t=0"));
             }
+        }
+        if !eq_parts.is_empty() {
+            // Single anequalizer node instead of up to 10 serial equalizer nodes.
+            f.push(format!("anequalizer={}", eq_parts.join("|")));
         }
         if self.treble.abs() > 0.5 {
             f.push(format!("treble=g={:.1}:f=4000", self.treble));

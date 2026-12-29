@@ -86,16 +86,20 @@ impl WaveMode {
     fn keywords(self) -> &'static [&'static str] {
         match self {
             WaveMode::Calm => &[
-                "ambient", "chill", "lofi", "lo-fi", "acoustic", "piano", "soul", "r&b", "rnb", "jazz",
-                "sad", "slowed", "dream", "indie", "classical", "лирика",
+                "ambient", "chill", "lofi", "lo-fi", "acoustic", "acústico", "acustico", "piano",
+                "soul", "r&b", "rnb", "jazz", "sad", "slowed", "dream", "indie", "classical",
+                "calmo", "violão", "violao", "mpb", "bossa", "лирика",
             ],
             WaveMode::Energetic => &[
-                "phonk", "drill", "trap", "edm", "dance", "house", "techno", "drum", "dnb", "hardstyle",
-                "rock", "metal", "hyperpop", "sped up", "speed up", "club", "rage", "workout",
+                "phonk", "drill", "trap", "edm", "dance", "house", "techno", "drum", "dnb",
+                "hardstyle", "rock", "metal", "hyperpop", "sped up", "speed up", "club", "rage",
+                "workout", "funk", "mandelão", "mandelao", "mtg", "eletrônica", "eletronica",
+                "baile", "bass",
             ],
             WaveMode::NoWords => &[
-                "instrumental", "instrumentals", "ambient", "lofi", "lo-fi", "beat", "beats", "classical",
-                "piano", "soundtrack", "score", "minus", "минус", "инструментал", "orchestral",
+                "instrumental", "instrumentals", "ambient", "lofi", "lo-fi", "beat", "beats",
+                "classical", "piano", "soundtrack", "score", "minus", "минус", "инструментал",
+                "orchestral", "sem letra", "type beat", "synthwave",
             ],
             _ => &[],
         }
@@ -104,9 +108,18 @@ impl WaveMode {
     /// Search queries so the wave surely has tracks of the right mood.
     fn queries(self) -> &'static [&'static str] {
         match self {
-            WaveMode::Calm => &["chill lofi", "ambient chill", "sad slowed", "acoustic chill", "night drive chill"],
-            WaveMode::Energetic => &["phonk", "drill", "edm festival", "rage trap", "drum and bass", "hardstyle"],
-            WaveMode::NoWords => &["lofi beats instrumental", "ambient instrumental", "piano instrumental", "phonk instrumental", "chillhop"],
+            WaveMode::Calm => &[
+                "chill lofi", "ambient chill", "sad slowed", "acoustic chill",
+                "night drive chill", "acustico chill",
+            ],
+            WaveMode::Energetic => &[
+                "phonk", "drill", "edm festival", "rage trap", "drum and bass",
+                "hardstyle", "funk mandelao",
+            ],
+            WaveMode::NoWords => &[
+                "lofi beats instrumental", "ambient instrumental", "piano instrumental",
+                "phonk instrumental", "chillhop", "synthwave instrumental",
+            ],
             _ => &[],
         }
     }
@@ -233,6 +246,53 @@ fn rand_f32() -> f32 {
     x ^= x << 17;
     SEED.store(x, std::sync::atomic::Ordering::Relaxed);
     (x % 1_000_000) as f32 / 1_000_000.0
+}
+
+/// Normalized `(primary_artist, clean_title)` key to suppress duplicate reposts / re-uploads.
+fn canonical_key(t: &Track) -> String {
+    let raw_title = t.title();
+    // Drop "(feat. ...)", "[prod. by ...]", "(official audio)", etc.
+    let stripped = re_parens().replace_all(&raw_title, "");
+    let song = ["-", "–", "—"]
+        .iter()
+        .find_map(|sep| stripped.split_once(&format!(" {sep} ")).map(|(_, r)| r))
+        .unwrap_or(stripped.as_ref());
+    let clean_title: String = song
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == ' ')
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let primary = track_artists(t)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| norm(&t.artist()));
+    format!("{primary}|{clean_title}")
+}
+
+/// Duration sanity bounds (ms): filter out tiny teasers/skits and huge DJ mixes in normal waves.
+const MIN_TRACK_MS: u64 = 45_000;
+const MAX_TRACK_MS: u64 = 12 * 60_000;
+
+/// Combined engagement score (0.0..~0.55) favoring tracks with a healthy like-to-play ratio.
+fn engagement_bonus(t: &Track, mode: WaveMode) -> f32 {
+    let plays = t.playback_count.unwrap_or(0) as f32;
+    let likes = t.likes_count.unwrap_or(0) as f32;
+    let pop = if mode == WaveMode::Discover {
+        // Gentle floor in Discover so mega-hits don't drown out fresh finds
+        (plays.max(1.0).log10() / 10.0).min(0.25)
+    } else {
+        (plays.max(1.0).log10() / 7.0).min(0.45)
+    };
+    let ratio_bonus = if plays >= 100.0 && likes > 0.0 {
+        // Typical SoundCloud like ratio is ~1%–6%
+        ((likes / plays).clamp(0.0, 0.12) * 3.0).min(0.35)
+    } else {
+        0.0
+    };
+    pop + ratio_bonus
 }
 
 /// Pick up to `n` items with probability proportional to their weight.
@@ -382,6 +442,7 @@ impl Profile {
 /// Generate a batch of tracks (blocking, call it in the background).
 pub fn generate(api: &Client, p: &Profile, count: usize) -> Vec<Track> {
     // --- choose what to start from ---
+    let is_mood = matches!(p.mode, WaveMode::Calm | WaveMode::Energetic | WaveMode::NoWords);
     let seed_items: Vec<(Track, f32)> = p
         .seeds
         .iter()
@@ -390,11 +451,15 @@ pub fn generate(api: &Client, p: &Profile, count: usize) -> Vec<Track> {
                 .iter()
                 .map(|a| p.artists.get(a).copied().unwrap_or(0.0))
                 .sum();
-            (t.clone(), w.max(0.2))
+            let mood_mult = if is_mood {
+                if p.mode.matches(t) { 2.5 } else { 0.4 }
+            } else {
+                1.0
+            };
+            (t.clone(), (w.max(0.2) * mood_mult).sqrt())
         })
         .collect();
     // seeds come from different artists: weights are smoothed, at most one seed track per artist
-    let seed_items: Vec<(Track, f32)> = seed_items.into_iter().map(|(t, w)| (t, w.sqrt())).collect();
     let mut seeds: Vec<Track> = Vec::new();
     let mut seed_artists: HashSet<String> = HashSet::new();
     let radio = p.kind == WaveKind::Radio;
@@ -464,31 +529,52 @@ pub fn generate(api: &Client, p: &Profile, count: usize) -> Vec<Track> {
         }
     });
 
-    // --- ranking ---
+    // --- aggregate candidates (keep multi-source consensus count!) ---
     let max_aff = p.artists.values().copied().fold(1.0f32, f32::max);
-    let mut seen = HashSet::new();
-    let mut scored: Vec<(f32, Track)> = Vec::new();
+    // id -> (track, best_src, hit_count)
+    let mut agg: HashMap<u64, (Track, u8, u8)> = HashMap::new();
     for (t, src) in candidates {
-        if p.exclude.contains(&t.id) || !seen.insert(t.id) || t.is_preview() || !t.is_playable() {
+        if p.exclude.contains(&t.id) || t.is_preview() || !t.is_playable() {
             continue;
         }
+        let dur = t.full_duration.unwrap_or(t.duration);
+        if dur > 0 && !(MIN_TRACK_MS..=MAX_TRACK_MS).contains(&dur) {
+            continue;
+        }
+        agg.entry(t.id)
+            .and_modify(|e| {
+                e.1 = e.1.min(src);
+                e.2 = e.2.saturating_add(1);
+            })
+            .or_insert((t, src, 1));
+    }
+
+    // --- ranking ---
+    let mut scored: Vec<(f32, Track)> = Vec::new();
+    for (_, (t, src, hits)) in agg {
         let arts = track_artists(&t);
-        // the "familiarity" contribution is logarithmic so a favorite artist doesn't outweigh everything
-        let raw: f32 = arts
-            .iter()
-            .map(|a| p.artists.get(a).copied().unwrap_or(0.0))
-            .fold(0.0, f32::max);
-        let affinity = raw.signum() * (1.0 + raw.abs()).ln() / (1.0 + max_aff).ln();
-        let known = arts
-            .iter()
-            .any(|a| p.artists.get(a).copied().unwrap_or(0.0) > 0.3);
-        let has_feat = arts.iter().any(|a| p.feats.contains_key(a));
         if arts
             .iter()
             .any(|a| p.artists.get(a).copied().unwrap_or(0.0) < -2.5)
         {
             continue; // you keep skipping this artist
         }
+        // Preserve negative feedback even on collabs with neutral/liked artists
+        let max_a = arts
+            .iter()
+            .map(|a| p.artists.get(a).copied().unwrap_or(0.0))
+            .fold(0.0f32, f32::max);
+        let min_a = arts
+            .iter()
+            .map(|a| p.artists.get(a).copied().unwrap_or(0.0))
+            .fold(0.0f32, f32::min);
+        let raw = if min_a < -0.5 { max_a + min_a * 0.85 } else { max_a };
+        // Logarithmic familiarity curve so one favorite artist doesn't dominate everything
+        let affinity = raw.signum() * (1.0 + raw.abs()).ln() / (1.0 + max_aff).ln();
+        let known = arts
+            .iter()
+            .any(|a| p.artists.get(a).copied().unwrap_or(0.0) > 0.3);
+        let has_feat = arts.iter().any(|a| p.feats.contains_key(a));
 
         let mut score = match src {
             0 => 1.0,
@@ -496,6 +582,10 @@ pub fn generate(api: &Client, p: &Profile, count: usize) -> Vec<Track> {
             2 => 0.7,
             _ => 0.6,
         };
+        // Consensus bonus: tracks suggested by multiple independent seeds/sources
+        if hits > 1 {
+            score += 0.35 * ((hits - 1).min(3) as f32);
+        }
         let plays = t.playback_count.unwrap_or(0) as f32;
         match p.mode {
             WaveMode::Discover if known => score -= 1.2,
@@ -528,20 +618,26 @@ pub fn generate(api: &Client, p: &Profile, count: usize) -> Vec<Track> {
         if p.kind == WaveKind::Day && !known {
             score += 0.35; // discoveries of the day
         }
-        // a bit of popularity so tracks with 12 plays don't creep in
-        score += (plays.max(1.0).log10() / 7.0).min(0.5);
-        score += rand_f32() * 0.8; // variety
+        // Quality signal: smoothed popularity + like/play engagement ratio
+        score += engagement_bonus(&t, p.mode);
+        score += rand_f32() * 0.75; // variety
         scored.push((score, t));
     }
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
-    // --- variety: one track per artist per batch (up to two in "Favorites" and radio),
-    // all of the track's artists count, features included ---
+    // --- variety & duplicate-repost suppression ---
+    // Pass 1: cap tracks per artist (1 normal, 2 in Favorite/Radio) and drop duplicate (artist, title)
+    // Pass 2: if still short of `count / 2`, relax cap by +1 while avoiding back-to-back same artist
     let cap: u8 = if p.mode == WaveMode::Favorite || radio { 2 } else { 1 };
     let mut per_artist: HashMap<String, u8> = HashMap::new();
-    let mut out = Vec::new();
-    let mut rest = Vec::new();
+    let mut seen_canon: HashSet<String> = HashSet::new();
+    let mut out: Vec<Track> = Vec::new();
+    let mut rest: Vec<Track> = Vec::new();
     for (_, t) in scored {
+        let canon = canonical_key(&t);
+        if !canon.ends_with('|') && !seen_canon.insert(canon) {
+            continue; // duplicate upload / repost of the same track
+        }
         let mut arts = track_artists(&t);
         if arts.is_empty() {
             arts.push(norm(&t.artist()));
@@ -558,9 +654,28 @@ pub fn generate(api: &Client, p: &Profile, count: usize) -> Vec<Track> {
             break;
         }
     }
-    // if there weren't enough different artists, fill up from the deferred ones
     if out.len() < count / 2 {
-        out.extend(rest.into_iter().take(count / 2 - out.len()));
+        let mut deferred = Vec::new();
+        for t in rest {
+            let last_arts: HashSet<String> = out
+                .last()
+                .map(track_artists)
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            let cur_arts = track_artists(&t);
+            if cur_arts.iter().any(|a| last_arts.contains(a)) {
+                deferred.push(t);
+                continue;
+            }
+            out.push(t);
+            if out.len() >= count / 2 {
+                break;
+            }
+        }
+        if out.len() < count / 2 {
+            out.extend(deferred.into_iter().take(count / 2 - out.len()));
+        }
     }
     out
 }
@@ -591,5 +706,25 @@ mod tests {
         assert!(a.contains(&"cardinparis".to_string()), "{a:?}");
         let t = track("Aarne", "Не в тусе ft. Платина");
         assert!(track_artists(&t).contains(&"платина".to_string()));
+    }
+
+    #[test]
+    fn canonical_key_dedupes_reposts() {
+        let a = track("Artist", "Artist - Night Drive (feat. Guest) [prod. X]");
+        let b = track("Artist", "Night Drive (Official Audio)");
+        assert_eq!(canonical_key(&a), canonical_key(&b));
+    }
+
+    #[test]
+    fn engagement_prefers_high_like_ratio() {
+        let gem: Track = serde_json::from_value(serde_json::json!({
+            "id": 1, "title": "Gem", "playback_count": 5000, "likes_count": 400
+        }))
+        .unwrap();
+        let spam: Track = serde_json::from_value(serde_json::json!({
+            "id": 2, "title": "Spam", "playback_count": 5000, "likes_count": 10
+        }))
+        .unwrap();
+        assert!(engagement_bonus(&gem, WaveMode::Mix) > engagement_bonus(&spam, WaveMode::Mix));
     }
 }

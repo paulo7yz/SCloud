@@ -4975,31 +4975,172 @@ impl App {
                     egui::Slider::new(&mut fx.muffle, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
                 );
 
-                group(ui, crate::i18n::t("Эквалайзер"));
+                group(ui, "Equalizador");
+
+                // ---- Presets embutidos de 1 clique ----
+                const EQ_PRESETS: [(&str, [f32; 10]); 8] = [
+                    ("Flat", [0.0; 10]),
+                    ("EDM / EZ10", [8.0, 6.5, 3.0, -2.5, -1.5, -0.5, 1.0, 2.0, 3.0, 2.5]),
+                    ("Bass Boost", [7.5, 6.0, 4.0, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                    ("Rock", [4.0, 3.0, 1.0, -1.0, -1.5, 0.0, 2.0, 3.5, 4.0, 3.5]),
+                    ("Pop", [-1.0, 1.5, 3.5, 4.0, 2.5, 0.0, -1.0, 1.0, 2.5, 3.0]),
+                    ("Hip-Hop", [5.5, 4.5, 2.0, 0.5, -1.0, -0.5, 1.5, 2.0, 3.0, 2.5]),
+                    ("Vocal", [-2.0, -1.5, 0.0, 2.5, 4.5, 4.0, 2.0, 0.5, -1.0, -1.5]),
+                    ("Noite", [2.0, 1.5, 0.5, 0.0, 0.0, 0.0, -1.0, -2.0, -3.5, -5.0]),
+                ];
+                let eq_matches = |a: &[f32; 10], b: &[f32; 10]| -> bool {
+                    a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() < 0.05)
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                    for (name, curve) in EQ_PRESETS {
+                        if chip(ui, name, eq_matches(&fx.eq, &curve)) {
+                            fx.eq = curve;
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+
+                // ---- 10 bandas verticais com valor em dB e reset por duplo clique ----
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().slider_width = 110.0;
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().slider_width = 132.0;
                     for (b, freq) in crate::fx::EQ_BANDS.iter().enumerate() {
                         ui.vertical(|ui| {
-                            ui.add(
-                                egui::Slider::new(&mut fx.eq[b], -12.0..=12.0)
-                                    .vertical()
-                                    .show_value(false)
-                                    .trailing_fill(true),
-                            )
-                            .on_hover_text(format!("{:+.1} дБ", fx.eq[b]));
-                            let label = if *freq >= 1000 { format!("{}k", freq / 1000) } else { freq.to_string() };
+                            ui.set_min_width(30.0);
+                            let val_color = if fx.eq[b].abs() > 0.2 { c_accent() } else { c_muted() };
+                            let val_lbl = ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{:+.1}", fx.eq[b]))
+                                        .size(9.5)
+                                        .color(val_color),
+                                )
+                                .sense(Sense::click()),
+                            );
+                            if val_lbl.double_clicked() {
+                                fx.eq[b] = 0.0;
+                            }
+                            let sl = ui
+                                .add(
+                                    egui::Slider::new(&mut fx.eq[b], -12.0..=12.0)
+                                        .vertical()
+                                        .show_value(false)
+                                        .trailing_fill(true),
+                                )
+                                .on_hover_text(format!("{freq} Hz: {:+.1} dB (duplo clique zera)", fx.eq[b]));
+                            if sl.double_clicked() {
+                                fx.eq[b] = 0.0;
+                            }
+                            let label = if *freq >= 1000 {
+                                format!("{}k", freq / 1000)
+                            } else {
+                                freq.to_string()
+                            };
                             ui.label(RichText::new(label).size(10.0).color(c_muted()));
                         });
                     }
                 });
-                ui.horizontal(|ui| {
+                ui.add_space(4.0);
+
+                // ---- Ações rápidas de EQ ----
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
                     if chip(ui, crate::i18n::t("Выровнять громкость"), fx.normalize) {
                         fx.normalize = !fx.normalize;
                     }
-                    if fx.eq.iter().any(|g| g.abs() > 0.2) && chip(ui, crate::i18n::t("Сбросить EQ"), false) {
+                    if chip(ui, "−1 dB", false) {
+                        for v in &mut fx.eq {
+                            *v = (*v - 1.0).clamp(-12.0, 12.0);
+                        }
+                    }
+                    if chip(ui, "+1 dB", false) {
+                        for v in &mut fx.eq {
+                            *v = (*v + 1.0).clamp(-12.0, 12.0);
+                        }
+                    }
+                    if fx.eq.iter().any(|g| g.abs() > 0.2) && chip(ui, "Zerar EQ", false) {
                         fx.eq = [0.0; 10];
                     }
                 });
+                ui.add_space(6.0);
+
+                // ---- Perfis customizados salvos em ~/.config/scloud/eq_presets.json ----
+                let presets_path = dirs::config_dir()
+                    .unwrap_or_else(|| std::path::PathBuf::from("."))
+                    .join("scloud")
+                    .join("eq_presets.json");
+                let list_id = egui::Id::new("eq-user-presets");
+                let name_id = egui::Id::new("eq-new-preset-name");
+                let mut user_presets: Vec<(String, [f32; 10])> = ui
+                    .ctx()
+                    .data(|d| d.get_temp(list_id))
+                    .unwrap_or_else(|| {
+                        let loaded: Vec<(String, [f32; 10])> = std::fs::read_to_string(&presets_path)
+                            .ok()
+                            .and_then(|s| serde_json::from_str(&s).ok())
+                            .unwrap_or_default();
+                        ui.ctx().data_mut(|d| d.insert_temp(list_id, loaded.clone()));
+                        loaded
+                    });
+                let mut new_name: String = ui
+                    .ctx()
+                    .data(|d| d.get_temp(name_id))
+                    .unwrap_or_default();
+                let mut changed_presets = false;
+
+                ui.label(RichText::new("Meus perfis de EQ").size(11.0).color(c_muted()));
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut new_name)
+                            .hint_text("Nome do perfil (ex.: Fone PC)")
+                            .desired_width(180.0),
+                    );
+                    if chip(ui, "Salvar perfil", false) {
+                        let trimmed = new_name.trim().to_string();
+                        if !trimmed.is_empty() {
+                            if let Some(existing) = user_presets.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(&trimmed)) {
+                                existing.1 = fx.eq;
+                            } else {
+                                user_presets.push((trimmed, fx.eq));
+                            }
+                            new_name.clear();
+                            changed_presets = true;
+                        }
+                    }
+                });
+                ui.ctx().data_mut(|d| d.insert_temp(name_id, new_name));
+
+                if !user_presets.is_empty() {
+                    let mut remove_idx: Option<usize> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                        for (i, (pname, curve)) in user_presets.iter().enumerate() {
+                            if chip(ui, pname, eq_matches(&fx.eq, curve)) {
+                                fx.eq = *curve;
+                            }
+                            if ui
+                                .add(egui::Button::new(RichText::new("×").size(10.0).color(c_muted())).frame(false))
+                                .on_hover_text(format!("Remover perfil \"{pname}\""))
+                                .clicked()
+                            {
+                                remove_idx = Some(i);
+                            }
+                        }
+                    });
+                    if let Some(i) = remove_idx {
+                        user_presets.remove(i);
+                        changed_presets = true;
+                    }
+                }
+                if changed_presets {
+                    if let Some(parent) = presets_path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if let Ok(json) = serde_json::to_string_pretty(&user_presets) {
+                        let _ = std::fs::write(&presets_path, json);
+                    }
+                    ui.ctx().data_mut(|d| d.insert_temp(list_id, user_presets));
+                }
 
                 group(ui, crate::i18n::t("Эффекты"));
                 ui.horizontal_wrapped(|ui| {

@@ -6889,8 +6889,8 @@ fn wave_card(ui: &mut Ui, kind: WaveKind, active: bool, loading: bool) -> bool {
     let h = anim(ui, r.id, r.hovered());
     let live = anim(ui, r.id.with("live"), r.hovered() || (active && !loading));
     let time = ui.input(|i| i.time) as f32;
-    if live > 0.01 {
-        ui.ctx().request_repaint();
+    if live > 0.01 && ui.ctx().input(|i| i.viewport().focused.unwrap_or(true)) {
+        ui.ctx().request_repaint_after(Duration::from_millis(200));
     }
     let rect = rect.translate(Vec2::new(0.0, -3.0 * h));
     let p = ui.painter();
@@ -7883,7 +7883,7 @@ fn play_button(ui: &mut Ui, paused: bool, loading: bool) -> bool {
             let a = time * 4.0 + k as f32 * 2.1;
             p.circle_filled(c + Vec2::new(a.cos(), a.sin()) * r * 0.45, 2.2, ink);
         }
-        ui.ctx().request_repaint();
+        ui.ctx().request_repaint_after(Duration::from_millis(120));
     } else if paused {
         let s = r * 0.5;
         let pts = vec![

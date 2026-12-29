@@ -2632,13 +2632,49 @@ impl App {
         } else {
             self.wave_mode.title().to_string()
         };
-        p.text(
-            Pos2::new(sc.x, ty + tg.size().y + 6.0),
+        let sub_pos = Pos2::new(sc.x, ty + tg.size().y + 6.0);
+        let sub_rect = p.text(
+            sub_pos,
             egui::Align2::CENTER_TOP,
             sub,
             egui::FontId::new(14.0, fam_semi()),
             Color32::from_white_alpha(200),
         );
+        ui.interact(
+            sub_rect.expand2(Vec2::new(12.0, 6.0)),
+            ui.id().with("wave_ab_tip"),
+            Sense::hover(),
+        )
+        .on_hover_ui(|ui| {
+            let m = wave::WaveModel::load();
+            ui.label(
+                RichText::new("Experimento A/B do Wave")
+                    .strong()
+                    .color(Color32::WHITE),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "A (fixo): {} plays · like {:.1}% · skip {:.1}% · {:.0}s médio",
+                    m.ab_a.plays,
+                    m.ab_a.like_rate() * 100.0,
+                    m.ab_a.skip_rate() * 100.0,
+                    m.ab_a.avg_listen_sec(),
+                ))
+                .color(Color32::from_gray(200))
+                .size(12.0),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "B (aprendido + MMR): {} plays · like {:.1}% · skip {:.1}% · {:.0}s médio",
+                    m.ab_b.plays,
+                    m.ab_b.like_rate() * 100.0,
+                    m.ab_b.skip_rate() * 100.0,
+                    m.ab_b.avg_listen_sec(),
+                ))
+                .color(Color32::from_rgb(130, 230, 150))
+                .size(12.0),
+            );
+        });
 
         let track = self.wave.and(self.current_track().cloned());
         let cover_y = ty + tg.size().y + 44.0;

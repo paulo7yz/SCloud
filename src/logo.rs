@@ -59,9 +59,10 @@ pub fn header(
         Vec2::splat(mark * (1.0 + 0.1 * h)),
     );
     let phase = playing.then(|| ui.input(|i| i.time) as f32);
-    if playing {
+    let focused = ui.ctx().input(|i| i.viewport().focused.unwrap_or(true));
+    if playing && focused {
         ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(40));
+            .request_repaint_after(std::time::Duration::from_millis(250));
     }
     paint(ui.painter(), mark_rect, accent, ink, phase);
     ui.painter().galley(

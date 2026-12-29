@@ -6542,8 +6542,8 @@ fn moon_button(ui: &mut Ui, size: f32, color: Color32, active: bool) -> Response
             painter.line_segment([p - Vec2::new(s, 0.0), p + Vec2::new(s, 0.0)], Stroke::new(1.0_f32, col));
             painter.line_segment([p - Vec2::new(0.0, s), p + Vec2::new(0.0, s)], Stroke::new(1.0_f32, col));
         }
-        if active {
-            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        if active && ui.ctx().input(|i| i.viewport().focused.unwrap_or(true)) {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -7167,7 +7167,9 @@ fn card(ui: &mut Ui, t: &Track, size: f32, is_current: bool) -> bool {
     // playing: bouncing bars in the bottom-left corner
     if is_current {
         let time = ui.input(|i| i.time) as f32;
-        ui.ctx().request_repaint_after(Duration::from_millis(40));
+        if ui.ctx().input(|i| i.viewport().focused.unwrap_or(true)) {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
         let base = Pos2::new(cr.left() + 12.0, cr.bottom() - 12.0);
         p.rect_filled(
             Rect::from_min_size(base - Vec2::new(5.0, 26.0), Vec2::new(30.0, 30.0)),

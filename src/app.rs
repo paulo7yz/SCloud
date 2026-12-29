@@ -1863,6 +1863,11 @@ impl App {
 
     /// While music plays the taskbar icon's equalizer "jumps"; on pause it freezes.
     fn animate_window_icon(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        // Wayland ignores runtime window icons (winit's set_window_icon is empty there)
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+            return;
+        }
         let playing = self.animate_taskbar
             && self.player.as_ref().is_some_and(|p| !p.is_paused())
             && self.loaded_at.is_some();
@@ -4747,7 +4752,7 @@ impl App {
             self.toast = None;
             return;
         }
-        ctx.request_repaint();
+        repaint_fade(ctx, el, 0.45, total - 0.5);
         let appear = (el / 0.45).min(1.0);
         let vanish = ((total - el) / 0.5).min(1.0);
         let k = ease_out_back(appear).min(1.2) * vanish.clamp(0.0, 1.0);
@@ -4810,7 +4815,9 @@ impl App {
         if self.notes.is_empty() {
             return;
         }
-        ctx.request_repaint();
+        for (_, at) in &self.notes {
+            repaint_fade(ctx, at.elapsed().as_secs_f32(), 0.4, total - 0.45);
+        }
         let screen = ctx.screen_rect();
         let w = 340.0;
         let mut y = screen.top() + 62.0;
@@ -5899,6 +5906,15 @@ impl eframe::App for App {
 }
 
 // ================= widgets =================
+
+/// Cards only move while appearing and vanishing; in between, sleep until the fade-out starts.
+fn repaint_fade(ctx: &egui::Context, elapsed: f32, appear: f32, vanish_at: f32) {
+    if elapsed < appear || elapsed >= vanish_at {
+        ctx.request_repaint();
+    } else {
+        ctx.request_repaint_after(Duration::from_secs_f32(vanish_at - elapsed));
+    }
+}
 
 /// Fonts live next to the app (app\\fonts) or in the setup cache.
 /// If the files are missing, egui's built-in fonts are used and everything keeps working.
@@ -7837,10 +7853,22 @@ fn waveform_seek(
         0.0
     };
     // smooth progress (between mpv polls) and a gentle glide when seeking
-    let played = if drag.is_some() {
-        ctx.animate_value_with_time(resp.id.with("played"), target, 0.0)
-    } else {
-        ctx.animate_value_with_time(resp.id.with("played"), target, 0.25)
+    // Glide only after a jump (seek / new track). `animate_value_with_time` can't be used here:
+    // the target moves on every frame during playback, so it would request a repaint every vsync.
+    let played = {
+        let id = resp.id.with("played");
+        let now = ui.input(|i| i.time);
+        let (prev, mut from, mut start) =
+            ctx.data(|d| d.get_temp::<(f32, f32, f64)>(id)).unwrap_or((target, target, -1.0));
+        if (target - prev).abs() as f64 * dur > 2.0 {
+            (from, start) = (prev, now);
+        }
+        let k = if drag.is_some() { 1.0 } else { ((now - start) / 0.25).clamp(0.0, 1.0) as f32 };
+        if k < 1.0 {
+            ctx.request_repaint();
+        }
+        ctx.data_mut(|d| d.insert_temp(id, (target, from, start)));
+        from + (target - from) * k
     };
     // bars "grow" for a new track and when the waveform finishes loading
     let grow_id = egui::Id::new(("wave-grow", key, samples.is_some()));

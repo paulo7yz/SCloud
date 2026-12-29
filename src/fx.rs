@@ -233,7 +233,8 @@ impl Fx {
         if f.is_empty() {
             String::new()
         } else {
-            format!("lavfi=[{}]", f.join(","))
+            // without threads=1 FFmpeg starts one filter worker per CPU core
+            format!("lavfi=[{}]:o=[threads=1]", f.join(","))
         }
     }
 

@@ -3490,6 +3490,25 @@ impl App {
                     }
                 }
             }
+            if self.lib_tab == LibTab::Likes {
+                ui.add_space(8.0);
+                if self.sc_me.is_some() {
+                    if !self.pending_likes.is_empty() {
+                        let n = self.pending_likes.len();
+                        ui.label(
+                            RichText::new(format!("{n} pendente(s)"))
+                                .size(12.0)
+                                .color(c_accent()),
+                        );
+                    }
+                    if chip(ui, "↻ Sincronizar", false) && !self.sc_busy {
+                        actions.push(Action::ScSync);
+                    }
+                }
+                if chip(ui, "Resolver captcha", false) && !self.sc_busy {
+                    actions.push(Action::ScLogin);
+                }
+            }
         });
         ui.add_space(8.0);
         if self.lib_tab == LibTab::Playlists {

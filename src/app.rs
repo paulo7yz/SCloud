@@ -597,7 +597,7 @@ impl App {
             fullscreen: settings["fullscreen"].as_bool().unwrap_or(true),
             waveform: None,
             pending_plays: Vec::new(),
-            pending_likes: Vec::new(),
+            pending_likes: load_pending_likes(),
             theme: theme_settings,
             shown_page: Page::Home,
             page_changed: Instant::now(),
@@ -912,6 +912,7 @@ impl App {
                 } => {
                     self.pending_likes.retain(|(id, _)| *id != track_id);
                     self.pending_likes.push((track_id, liked));
+                    save_pending_likes(&self.pending_likes);
                     self.status = Some(format!(
                         "A curtida não chegou ao SoundCloud ({error}) — na fila ({} pendente(s))",
                         self.pending_likes.len()
@@ -1077,10 +1078,39 @@ impl App {
                 Msg::ScSync { likes, history } => {
                     self.sc_busy = false;
                     let mut errors = Vec::new();
+                    let snapshot: Vec<(u64, bool)> = ctx
+                        .data(|d| d.get_temp(egui::Id::new("sync-pending-snapshot")))
+                        .unwrap_or_default();
+                    let mut kept = 0usize;
                     match likes {
-                        Ok(l) => self.library.likes = l,
+                        Ok(mut l) => {
+                            // Preserve any likes/dislikes that haven't synced yet (both in-flight snapshot and current queue).
+                            let mut combined: Vec<(u64, bool)> = snapshot;
+                            for &(pid, plik) in &self.pending_likes {
+                                combined.retain(|(id, _)| *id != pid);
+                                combined.push((pid, plik));
+                            }
+                            for (pid, plik) in combined {
+                                if plik {
+                                    if !l.iter().any(|t| t.id == pid) {
+                                        if let Some(local_track) =
+                                            self.library.likes.iter().find(|t| t.id == pid).cloned()
+                                        {
+                                            l.insert(0, local_track);
+                                            kept += 1;
+                                        }
+                                    }
+                                } else {
+                                    l.retain(|t| t.id != pid);
+                                }
+                            }
+                            self.library.likes = l;
+                        }
                         Err(e) => errors.push(crate::i18n::tf("лайки: {e}", &[("{e}", format!("{e}"))])),
                     }
+                    ctx.data_mut(|d| {
+                        d.remove::<Vec<(u64, bool)>>(egui::Id::new("sync-pending-snapshot"));
+                    });
                     match history {
                         Ok(h) if !h.is_empty() => self.library.history = h,
                         Ok(_) => {}
@@ -1088,13 +1118,20 @@ impl App {
                     }
                     self.library.save();
                     self.status = if errors.is_empty() {
-                        Some(crate::i18n::tf(
-                            "Синхронизировано с SoundCloud: {} лайков, {} в истории",
-                            &[
-                                ("{}", format!("{}", self.library.likes.len())),
-                                ("{}", format!("{}", self.library.history.len())),
-                            ],
-                        ))
+                        if kept > 0 {
+                            Some(format!(
+                                "Sincronizado: {} curtidas ({kept} pendente(s) preservada(s) localmente)",
+                                self.library.likes.len()
+                            ))
+                        } else {
+                            Some(crate::i18n::tf(
+                                "Синхронизировано с SoundCloud: {} лайков, {} в истории",
+                                &[
+                                    ("{}", format!("{}", self.library.likes.len())),
+                                    ("{}", format!("{}", self.library.history.len())),
+                                ],
+                            ))
+                        }
                     } else {
                         Some(crate::i18n::tf(
                             "Синхронизация частично не удалась ({})",
@@ -1545,6 +1582,7 @@ impl App {
                 } else {
                     self.pending_likes.retain(|(id, _)| *id != t.id);
                     self.pending_likes.push((t.id, liked));
+                    save_pending_likes(&self.pending_likes);
                     self.status = Some(format!(
                         "Curtida salva só localmente — entre no SoundCloud para sincronizar ({} pendente(s))",
                         self.pending_likes.len()
@@ -1580,6 +1618,10 @@ impl App {
             }
             Action::ScSync => {
                 let Some(uid) = self.sc_me.as_ref().map(|m| m.id) else { return };
+                let snapshot = self.pending_likes.clone();
+                ctx.data_mut(|d| {
+                    d.insert_temp(egui::Id::new("sync-pending-snapshot"), snapshot);
+                });
                 self.flush_pending_likes(ctx);
                 self.sc_busy = true;
                 let (api, tx, ctx1) = (self.api.clone(), self.tx.clone(), ctx.clone());
@@ -1913,6 +1955,7 @@ impl App {
             return;
         }
         let likes = std::mem::take(&mut self.pending_likes);
+        save_pending_likes(&self.pending_likes);
         let (api, tx, ctx, uid) = (self.api.clone(), self.tx.clone(), ctx.clone(), me.id);
         std::thread::spawn(move || {
             for (tid, liked) in likes {
@@ -5913,6 +5956,34 @@ fn repaint_fade(ctx: &egui::Context, elapsed: f32, appear: f32, vanish_at: f32) 
         ctx.request_repaint();
     } else {
         ctx.request_repaint_after(Duration::from_secs_f32(vanish_at - elapsed));
+    }
+}
+
+fn pending_likes_path() -> std::path::PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("scloud")
+        .join("pending_likes.json")
+}
+
+fn load_pending_likes() -> Vec<(u64, bool)> {
+    std::fs::read_to_string(pending_likes_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_pending_likes(pending: &[(u64, bool)]) {
+    let p = pending_likes_path();
+    if pending.is_empty() {
+        let _ = std::fs::remove_file(p);
+        return;
+    }
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string(pending) {
+        let _ = std::fs::write(p, json);
     }
 }
 

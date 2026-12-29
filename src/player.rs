@@ -14,6 +14,13 @@ impl Player {
             ("vid", "no"),
             ("video", "no"),
             ("ytdl", "no"),
+            ("config", "no"),
+            ("load-scripts", "no"),
+            ("osc", "no"),
+            ("osd-level", "0"),
+            ("audio-file-auto", "no"),
+            ("sub-auto", "no"),
+            ("ad-lavc-threads", "1"),
             ("keep-open", "yes"),
             // changing the speed changes the pitch too, which is how "slowed" / "nightcore" sound
             ("audio-pitch-correction", "no"),

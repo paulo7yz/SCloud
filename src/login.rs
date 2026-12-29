@@ -418,6 +418,73 @@ pub fn run_bridge() {
         Err(_) => std::process::exit(2),
     };
 
+    fn dd_cookie_path() -> PathBuf {
+        dirs::data_local_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("SCloud")
+            .join("datadome.cookie")
+    }
+
+    fn save_dd_cookie(raw_cookie: &str) {
+        let path = dd_cookie_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, raw_cookie);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+
+    fn load_dd_cookie() -> Option<String> {
+        let s = std::fs::read_to_string(dd_cookie_path()).ok()?;
+        let s = s.trim().to_string();
+        if s.contains("datadome=") {
+            Some(s)
+        } else {
+            None
+        }
+    }
+
+    fn apply_dd_cookie(wv: &wry::WebView, raw_cookie: &str, val: &str) -> bool {
+        // Delete existing datadome cookies first so WebKitGTK doesn't send a stale duplicate
+        for target_url in ["https://soundcloud.com", "https://api-v2.soundcloud.com"] {
+            if let Ok(cookies) = wv.cookies_for_url(target_url) {
+                for c in cookies {
+                    if c.name() == "datadome" {
+                        let _ = wv.delete_cookie(&c);
+                    }
+                }
+            }
+        }
+        let cookie_obj = match wry::cookie::Cookie::parse(raw_cookie.to_string()) {
+            Ok(mut c) => {
+                if c.domain().is_none() {
+                    c.set_domain(".soundcloud.com");
+                }
+                if c.path().is_none() {
+                    c.set_path("/");
+                }
+                c
+            }
+            Err(_) => wry::cookie::Cookie::build(("datadome", val.to_string()))
+                .domain(".soundcloud.com")
+                .path("/")
+                .secure(true)
+                .same_site(wry::cookie::SameSite::Lax)
+                .build(),
+        };
+        match wv.set_cookie(&cookie_obj) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("[bridge] falha em set_cookie: {e}");
+                false
+            }
+        }
+    }
+
     fn extract_dd_value(cookie_str: &str) -> Option<String> {
         let rest = cookie_str.split("datadome=").nth(1)?;
         let val = rest.split(';').next()?.trim();
@@ -511,6 +578,13 @@ pub fn run_bridge() {
     let mut active_captcha: Option<ActiveCaptcha> = None;
     let mut pending_dd_cookie: Option<String> = None;
     let mut override_dd: Option<String> = None;
+    if let Some(saved_raw) = load_dd_cookie() {
+        if let Some(val) = extract_dd_value(&saved_raw) {
+            let ok = apply_dd_cookie(&webview, &saved_raw, &val);
+            eprintln!("[bridge] datadome restaurado do disco (dd_len={}, set_cookie={ok})", val.len());
+            override_dd = Some(val);
+        }
+    }
     let mut last_activity = std::time::Instant::now();
     let idle = Duration::from_secs(BRIDGE_IDLE_SECS);
     let captcha_timeout = Duration::from_secs(110);
@@ -556,15 +630,16 @@ pub fn run_bridge() {
                 last_activity = std::time::Instant::now();
                 if cmd == "__ready__" {
                     ready = true;
-                    // Persist refreshed datadome cookie into soundcloud.com if captured from captcha JSON
+                    // Verify WebKitGTK cookie jar matches the refreshed datadome cookie before sending retries
                     if let Some(raw_cookie) = pending_dd_cookie.take() {
-                        let safe_cookie = raw_cookie
-                            .split(';')
-                            .filter(|p| !p.trim().eq_ignore_ascii_case("HttpOnly"))
-                            .collect::<Vec<_>>()
-                            .join(";");
-                        if let Ok(js_val) = serde_json::to_string(&safe_cookie) {
-                            let _ = webview.evaluate_script(&format!("try {{ document.cookie = {js_val}; }} catch (_) {{}}"));
+                        if let Some(val) = extract_dd_value(&raw_cookie) {
+                            let jar_matches = get_datadome(&webview).as_deref() == Some(val.as_str());
+                            if !jar_matches {
+                                let ok = apply_dd_cookie(&webview, &raw_cookie, &val);
+                                eprintln!("[bridge] reaplicando datadome no cookie jar (set_cookie={ok})");
+                            }
+                            let after_matches = get_datadome(&webview).as_deref() == Some(val.as_str());
+                            eprintln!("[bridge] ready com datadome (cookie_match={after_matches}, dd_len={})", val.len());
                         }
                     }
                     let dd = override_dd.clone().or_else(|| get_datadome(&webview));
@@ -587,7 +662,9 @@ pub fn run_bridge() {
                         let src = v["__dd_src__"].as_str().unwrap_or("unknown");
                         if let Some(val) = extract_dd_value(cookie_str) {
                             if let Some(cap) = active_captcha.take() {
-                                eprintln!("[bridge] captcha resolvido ({src}, dd_len={}); reenviando requisicao", val.len());
+                                let set_ok = apply_dd_cookie(&webview, cookie_str, &val);
+                                save_dd_cookie(cookie_str);
+                                eprintln!("[bridge] captcha resolvido ({src}, dd_len={}, set_cookie={set_ok}); reenviando requisicao", val.len());
                                 override_dd = Some(val);
                                 pending_dd_cookie = Some(cookie_str.to_string());
                                 window.set_visible(false);

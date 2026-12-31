@@ -980,9 +980,9 @@ pub fn record_skip_or_listen(t: &Track, pos_sec: f64, dur_sec: f64, liked_artist
             let count = model.track_skip_counts.entry(t.id).or_insert(0);
             *count = count.saturating_add(1);
             let days = if is_strong_skip || *count >= 2 {
-                (*count as u64).min(4) * 3 // 3..12 days cooldown
+                14 + ((*count as u64).saturating_sub(1)).min(4) * 7 // 14..42 days cooldown
             } else {
-                1 // light 1-day cooldown
+                7 // 7-day cooldown even for light skips
             };
             model.track_cooldowns.insert(t.id, now + days * 86_400);
         }
@@ -1380,7 +1380,7 @@ pub fn ab_summary() -> String {
 // In-memory TTL cache for Wave source calls
 // =====================================================================
 
-const CACHE_TTL: Duration = Duration::from_secs(600);
+const CACHE_TTL: Duration = Duration::from_secs(180);
 const CACHE_MAX_ENTRIES: usize = 128;
 
 fn source_cache() -> &'static Mutex<HashMap<String, (Instant, Vec<Track>)>> {
@@ -1596,16 +1596,17 @@ impl Profile {
             seeds
         };
 
-        // Hard-exclude disliked, already queued, and only the very last 3 played tracks.
-        // Older recent plays get a soft penalty (-0.5 decaying to 0.0) so occasional replays work.
+        // Hard-exclude disliked, already queued, and the last 25-40 played tracks
+        // so the FY stops looping the same songs back into the queue.
         let mut exclude: HashSet<u64> = lib.disliked.iter().copied().collect();
         exclude.extend(in_queue.iter().map(|t| t.id));
-        exclude.extend(lib.history.iter().take(3).map(|t| t.id));
-        let soft_window = if kind == WaveKind::Day { 60 } else { 25 };
+        let hard_recent = if kind == WaveKind::Day { 40 } else { 25 };
+        exclude.extend(lib.history.iter().take(hard_recent).map(|t| t.id));
+        let soft_window = if kind == WaveKind::Day { 80 } else { 50 };
         let mut soft_recent: HashMap<u64, f32> = HashMap::new();
-        for (i, t) in lib.history.iter().enumerate().skip(3).take(soft_window) {
-            let decay = 1.0 - (i as f32 / (soft_window as f32 + 3.0));
-            soft_recent.entry(t.id).or_insert(0.5 * decay.max(0.1));
+        for (i, t) in lib.history.iter().enumerate().skip(hard_recent).take(soft_window) {
+            let decay = 1.0 - ((i - hard_recent) as f32 / (soft_window as f32 + 1.0));
+            soft_recent.entry(t.id).or_insert(1.2 * decay.max(0.15));
         }
         let recent_artists: HashSet<String> = in_queue
             .iter()
@@ -1690,14 +1691,14 @@ pub fn generate(api: &Client, p: &Profile, count: usize) -> Vec<Track> {
         }
         seed_artists.extend(arts);
         seeds.push(t);
-        if seeds.len() >= if radio { 1 } else { 8 } {
+        if seeds.len() >= if radio { 1 } else { 6 } {
             break;
         }
     }
 
     let mut feat_items: Vec<(String, f32)> = p.feats.iter().map(|(k, v)| (k.clone(), *v)).collect();
     feat_items.retain(|x| p.artists.get(&x.0).copied().unwrap_or(0.0) > -1.0);
-    let feat_names = weighted_pick(&feat_items, 3);
+    let feat_names = weighted_pick(&feat_items, 4);
 
     let up_items: Vec<(u64, f32)> = p.uploaders.iter().map(|(k, v)| (*k, *v)).collect();
     let uploaders = weighted_pick(
@@ -1714,7 +1715,7 @@ pub fn generate(api: &Client, p: &Profile, count: usize) -> Vec<Track> {
         Related(u64),
         Feat(String),
         Uploader(u64),
-        Query(&'static str),
+        Query(String),
     }
     let mut jobs: VecDeque<Job> = VecDeque::new();
     for t in &seeds {
@@ -1744,8 +1745,28 @@ pub fn generate(api: &Client, p: &Profile, count: usize) -> Vec<Track> {
     let qs = p.mode.queries();
     if !qs.is_empty() {
         let start = (rand_f32() * qs.len() as f32) as usize;
-        for k in 0..2 {
-            jobs.push_back(Job::Query(qs[(start + k) % qs.len()]));
+        for k in 0..3.min(qs.len()) {
+            jobs.push_back(Job::Query(qs[(start + k) % qs.len()].to_string()));
+        }
+    } else if !radio && matches!(p.mode, WaveMode::Mix | WaveMode::Discover) {
+        // Pull fresh DJs/tracks from the user's own seed genres instead of looping related()
+        let mut g_counts: HashMap<String, usize> = HashMap::new();
+        for s in &p.seeds {
+            if let Some(g) = s.genre.as_deref() {
+                let g = g.trim().to_lowercase();
+                if g.len() >= 3 && g != "other" && g != "music" {
+                    *g_counts.entry(g).or_default() += 1;
+                }
+            }
+        }
+        let mut top_g: Vec<(String, usize)> = g_counts.into_iter().collect();
+        top_g.sort_by(|a, b| b.1.cmp(&a.1));
+        if !top_g.is_empty() {
+            let pick_n = 3.min(top_g.len());
+            let start = (rand_f32() * top_g.len() as f32) as usize;
+            for k in 0..pick_n {
+                jobs.push_back(Job::Query(top_g[(start + k) % top_g.len()].0.clone()));
+            }
         }
     }
     let worker_count = jobs.len().clamp(1, 4);
@@ -1782,14 +1803,17 @@ pub fn generate(api: &Client, p: &Profile, count: usize) -> Vec<Track> {
                         }),
                         2u8,
                     ),
-                    Job::Query(q) => (
-                        cached_fetch(format!("q:{q}"), || {
-                            api.search_tracks(q, 0)
-                                .map(|p| p.tracks)
-                                .unwrap_or_default()
-                        }),
-                        3u8,
-                    ),
+                    Job::Query(q) => {
+                        let offset = ((rand_f32() * 3.0) as u32) * 20;
+                        (
+                            cached_fetch(format!("q:{q}:{offset}"), || {
+                                api.search_tracks(&q, offset)
+                                    .map(|p| p.tracks)
+                                    .unwrap_or_default()
+                            }),
+                            3u8,
+                        )
+                    }
                 };
                 // A source repeating a track is not consensus
                 let mut seen = HashSet::new();
@@ -1931,7 +1955,7 @@ pub fn generate(api: &Client, p: &Profile, count: usize) -> Vec<Track> {
         let mut score = if use_learned_mmr {
             dot(&model.weights, &f)
                 + model.ucb_bonus_for_mode(src, p.mode)
-                + rand_f32() * 0.15 // tiny tie-breaker; exploration handled by UCB1
+                + rand_f32() * 0.55 // meaningful tie-breaker so queues stay fresh
         } else {
             // Baseline: fixed hand-tuned weights, without embeddings, UCB1 or learning
             let mut base = PRIOR_WEIGHTS;
@@ -1975,7 +1999,7 @@ pub fn generate(api: &Client, p: &Profile, count: usize) -> Vec<Track> {
             score -= *pen;
         }
         if arts.iter().any(|a| p.recent_artists.contains(a)) {
-            score -= 0.9;
+            score -= 1.4;
         }
         scored.push(Candidate { score, track: t, info, src, feats: f });
     }
@@ -2012,10 +2036,11 @@ pub fn generate(api: &Client, p: &Profile, count: usize) -> Vec<Track> {
                 c.score = (c.score - mean) / std;
             }
         }
-        // MMR greedy selection with up to 2 reserved slots for non-related discovery sources
+        // MMR greedy selection reserving ~1/3 of slots for non-related discovery sources
+        let max_discovery = (count / 3).max(4) as u8;
         let mut discovery_used = 0u8;
         while chosen.len() < count && !pool.is_empty() {
-            let need_discovery = discovery_used < 2 && chosen.len() % 4 == 3;
+            let need_discovery = discovery_used < max_discovery && chosen.len() % 3 == 2;
             let mut best = pick_mmr(&pool, &chosen, &per_artist, cap, need_discovery);
             if best.is_none() && need_discovery {
                 best = pick_mmr(&pool, &chosen, &per_artist, cap, false);
